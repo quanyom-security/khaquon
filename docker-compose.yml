@@ -1,0 +1,29 @@
+services:
+  khaquon-console:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:8484:8484"
+    command: ["serve", "--bind", "127.0.0.1:8484"]
+
+  khaquon-scan-selftest:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/usr/local/bin/caplane-scan"]
+    command: ["self-test"]

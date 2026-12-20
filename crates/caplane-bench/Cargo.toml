@@ -1,0 +1,20 @@
+[package]
+name = "caplane-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Khaquon reproducible end-to-end loopback proxy benchmark."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "caplane-bench"
+path = "src/main.rs"
+
+[dependencies]
+caplane-core = { path = "../caplane-core" }
+caplane-receipts = { path = "../caplane-receipts" }
+caplane-proxy = { path = "../caplane-proxy" }
+serde_json = "1"

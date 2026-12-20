@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/caplane-core",
+  "crates/caplane-receipts",
+  "crates/caplane-scan",
+  "crates/caplane-proxy",
+  "crates/caplane-sandbox",
+  "crates/caplane-policy-gen",
+  "crates/caplane-server",
+  "crates/caplane-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+thiserror = "1"
+unicode-normalization = "0.1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
+rand = "0.8"
+hex = "0.4"

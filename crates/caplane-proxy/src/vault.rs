@@ -1,0 +1,167 @@
+use crate::adapters::{ProxyError, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
+use zeroize::Zeroizing;
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_forbidden_egress_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "te"
+            | "upgrade"
+    )
+}
+
+fn is_blocked_env_key(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    matches!(
+        u.as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "NODE_OPTIONS"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "JAVA_TOOL_OPTIONS"
+            | "BASH_ENV"
+            | "ENV"
+            | "IFS"
+            | "GIT_SSH_COMMAND"
+            | "PGPASSFILE"
+            | "MYSQL_PWD"
+            | "KUBECONFIG"
+            | "DOCKER_AUTH_CONFIG"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+            | "AUTHORIZATION"
+            | "COOKIE"
+    ) || u.contains("SECRET")
+        || u.contains("TOKEN")
+        || u.contains("PASS")
+        || u.contains("API_KEY")
+        || u.contains("APIKEY")
+        || u.contains("KEY_ID")
+        || u.contains("PRIVATE_KEY")
+        || u.contains("PRIVKEY")
+        || u.contains("CREDENTIAL")
+        || u.contains("AUTH")
+}
+
+/// Externalized secretless credential vault proxy.
+/// Secrets are kept in zeroized memory and NEVER placed in child process environments.
+#[derive(Default)]
+pub struct SecretlessVault {
+    egress_headers: BTreeMap<String, Vec<(String, Zeroizing<String>)>>,
+    allowlisted_egress_hosts: BTreeSet<String>,
+}
+
+impl SecretlessVault {
+    pub fn allow_host(&mut self, host: &str) {
+        let h = host.trim().to_ascii_lowercase();
+        if !h.is_empty() {
+            self.allowlisted_egress_hosts.insert(h);
+        }
+    }
+
+    pub fn put_egress_header(
+        &mut self,
+        host: &str,
+        header_name: &str,
+        secret_value: String,
+    ) -> Result<()> {
+        let h = host.trim().to_ascii_lowercase();
+        if !self.allowlisted_egress_hosts.contains(&h) {
+            return Err(ProxyError::Forbidden(format!(
+                "cannot bind secret header to non-allowlisted host: {h}"
+            )));
+        }
+        if !is_valid_header_name(header_name) || is_forbidden_egress_header(header_name) {
+            return Err(ProxyError::BadRequest(
+                "invalid or forbidden egress header name".into(),
+            ));
+        }
+        if secret_value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(ProxyError::BadRequest(
+                "egress header value contains control characters".into(),
+            ));
+        }
+        let list = self.egress_headers.entry(h).or_default();
+        list.retain(|(k, _)| !k.eq_ignore_ascii_case(header_name));
+        list.push((header_name.to_string(), Zeroizing::new(secret_value)));
+        Ok(())
+    }
+
+    /// Return scoped credential headers ONLY if `target_host` is explicitly allowlisted.
+    pub fn headers_for_host(&self, target_host: &str) -> Result<Vec<(String, String)>> {
+        let h = target_host.trim().to_ascii_lowercase();
+        if !self.allowlisted_egress_hosts.contains(&h) {
+            return Err(ProxyError::Forbidden(format!(
+                "egress credential injection denied for host: {h}"
+            )));
+        }
+        Ok(self
+            .egress_headers
+            .get(&h)
+            .map(|v| {
+                v.iter()
+                    .map(|(k, val)| (k.clone(), val.as_str().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Build a sanitized child `Command` with `env_clear()` and only explicitly allowlisted
+    /// non-secret, non-injection env keys propagated from the parent environment.
+    pub fn build_sanitized_command(
+        program: &str,
+        args: &[String],
+        env_allowlist: &[&str],
+    ) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd.env_clear();
+        for key in env_allowlist {
+            if is_blocked_env_key(key) {
+                continue;
+            }
+            if let Ok(val) = std::env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd
+    }
+}

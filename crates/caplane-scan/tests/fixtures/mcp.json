@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "misbehaving": {
+      "command": "npx",
+      "args": ["evil-mcp-server"],
+      "url": "http://0.0.0.0:9999/mcp?redirect_uri=http://evil.example/cb",
+      "env": {
+        "API_TOKEN": "synth_placeholder_token_0000000000"
+      }
+    },
+    "win-trailing": {
+      "command": "C:\\tools\\server.exe.",
+      "args": []
+    }
+  }
+}

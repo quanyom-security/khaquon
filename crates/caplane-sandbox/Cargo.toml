@@ -1,0 +1,21 @@
+[package]
+name = "caplane-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Khaquon sandbox backend trait, fail-closed isolation enforcement, Wasmtime config/adapter, and Firecracker/libkrun microVM adapter."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wasm = ["dep:wasmtime"]
+kvm = []
+
+[dependencies]
+caplane-core = { path = "../caplane-core" }
+thiserror = { workspace = true }
+serde = { workspace = true }
+wasmtime = { version = "51", optional = true }

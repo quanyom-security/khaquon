@@ -1,0 +1,27 @@
+[package]
+name = "caplane-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Khaquon local-first loopback control-plane UI and API (`khaquon serve`)."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "khaquon"
+path = "src/main.rs"
+
+[dependencies]
+caplane-core = { path = "../caplane-core" }
+caplane-receipts = { path = "../caplane-receipts" }
+caplane-proxy = { path = "../caplane-proxy" }
+caplane-scan = { path = "../caplane-scan" }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+subtle = "2"

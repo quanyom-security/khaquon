@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+    # Only affects nightly AVX-512 builds on curve25519-dalek 4.0.0-4.1.3;
+    # repo builds on stable rustc 1.100.1; remove once ed25519-dalek supports
+    # curve25519-dalek >= 5.1.0.
+    "RUSTSEC-2026-0620",
+]

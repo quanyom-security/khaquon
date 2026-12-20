@@ -1,0 +1,1072 @@
+use crate::fs_guard::{
+    check_json_depth_bounded, collect_files, read_file_bounded, rel_display, DEFAULT_MAX_FILES,
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_JSON_DEPTH,
+};
+use crate::model::{
+    redact_line_for_evidence, redact_secret, Finding, Result, ScanError, ScanReport, Severity,
+};
+use caplane_core::scan_hidden_unicode;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+pub struct ScanOptions {
+    pub target: PathBuf,
+    pub advisory_db: Option<PathBuf>,
+    pub max_files: usize,
+    pub max_file_bytes: u64,
+    pub max_json_depth: usize,
+    pub strict_unicode: bool,
+    pub exclude_tests_docs: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            target: PathBuf::from("."),
+            advisory_db: None,
+            max_files: DEFAULT_MAX_FILES,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_json_depth: DEFAULT_MAX_JSON_DEPTH,
+            strict_unicode: false,
+            exclude_tests_docs: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OsvAdvisory {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    affected: Vec<OsvAffected>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OsvAffected {
+    package: Option<OsvPackage>,
+    #[serde(default)]
+    versions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct OsvPackage {
+    #[serde(default)]
+    ecosystem: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum AdvisoryDbFile {
+    Array(Vec<OsvAdvisory>),
+    Wrapped { advisories: Vec<OsvAdvisory> },
+}
+
+type AdvisoryIndex = BTreeMap<(String, String), Vec<(String, String, Vec<String>)>>;
+
+const MAX_FINDINGS: usize = 10_000;
+
+fn load_advisory_index(path: &Path, max_bytes: u64, max_depth: usize) -> Result<AdvisoryIndex> {
+    let raw = read_file_bounded(path, max_bytes)?;
+    check_json_depth_bounded(&raw, max_depth)?;
+    let parsed: AdvisoryDbFile = serde_json::from_str(&raw)
+        .map_err(|e| ScanError::Parse(format!("advisory db json: {e}")))?;
+    let list = match parsed {
+        AdvisoryDbFile::Array(v) => v,
+        AdvisoryDbFile::Wrapped { advisories } => advisories,
+    };
+    let mut index: AdvisoryIndex = BTreeMap::new();
+    for adv in list {
+        for aff in adv.affected {
+            let Some(pkg) = aff.package else {
+                continue;
+            };
+            let key = (
+                pkg.ecosystem.to_ascii_lowercase(),
+                pkg.name.to_ascii_lowercase(),
+            );
+            index
+                .entry(key)
+                .or_default()
+                .push((adv.id.clone(), adv.summary.clone(), aff.versions));
+        }
+    }
+    Ok(index)
+}
+
+fn match_advisories(
+    index: &AdvisoryIndex,
+    ecosystem: &str,
+    pkg_name: &str,
+    version: &str,
+) -> Vec<(String, String)> {
+    let key = (
+        ecosystem.to_ascii_lowercase(),
+        pkg_name.to_ascii_lowercase(),
+    );
+    let Some(entries) = index.get(&key) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|(_, _, versions)| versions.iter().any(|v| v == version))
+        .map(|(id, summary, _)| (id.clone(), summary.clone()))
+        .collect()
+}
+
+fn secret_regexes() -> &'static [(&'static str, Regex)] {
+    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    RES.get_or_init(|| {
+        let defs = [
+            ("aws-access-key", r"\bAKIA[0-9A-Z]{16}\b"),
+            ("github-token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+            ("openai-like-key", r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+            ("slack-token", r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"),
+            ("private-key-header", r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+            (
+                "generic-secret-assign",
+                r#"(?i)\b(?:api[_-]?key|secret|token|password|passwd|client[_-]?secret)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_./+=-]{12,})"#,
+            ),
+        ];
+        defs.into_iter()
+            .filter_map(|(name, pat)| Regex::new(pat).ok().map(|r| (name, r)))
+            .collect()
+    })
+}
+
+fn is_mcp_config_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        file_name,
+        "mcp.json"
+            | ".mcp.json"
+            | "claude_desktop_config.json"
+            | "claude.json"
+            | "mcp_config.json"
+            | "copilot-mcp.json"
+    ) || lower.ends_with(".cursor/mcp.json")
+        || lower.ends_with(".windsurf/mcp_config.json")
+        || lower.ends_with(".vscode/mcp.json")
+        || lower.ends_with(".github/copilot/mcp.json")
+}
+
+fn is_env_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    (name == ".env" || name.starts_with(".env."))
+        && !name.ends_with(".example")
+        && !name.ends_with(".sample")
+}
+
+fn is_requirements_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    name.starts_with("requirements") && name.ends_with(".txt")
+}
+
+fn is_doc_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".md")
+        || lower.ends_with(".mdx")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".rst")
+}
+
+fn is_excluded_test_or_doc(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    if name == "readme.md" {
+        return true;
+    }
+    lower
+        .split('/')
+        .any(|seg| matches!(seg, "docs" | "tests" | "__tests__" | "i18n"))
+}
+
+fn is_rfc8252_loopback_http(after_scheme: &str) -> bool {
+    for prefix in ["127.0.0.1", "localhost", "[::1]"] {
+        if let Some(rest) = after_scheme.strip_prefix(prefix) {
+            if rest.is_empty()
+                || matches!(
+                    rest.as_bytes()[0],
+                    b':' | b'/'
+                        | b'?'
+                        | b'#'
+                        | b'"'
+                        | b'\''
+                        | b' '
+                        | b'\t'
+                        | b','
+                        | b')'
+                        | b']'
+                        | b'}'
+                        | b'>'
+                        | b';'
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_insecure_redirect_uri(trimmed: &str, lower: &str) -> bool {
+    if !lower.contains("redirect_uri") {
+        return false;
+    }
+    if trimmed.contains('*') {
+        return true;
+    }
+    let mut rest = lower;
+    while let Some(pos) = rest.find("http://") {
+        let after = &rest[pos + 7..];
+        if !is_rfc8252_loopback_http(after) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn scan_unicode_lines(rel: &str, content: &str, strict_unicode: bool, findings: &mut Vec<Finding>) {
+    let doc = is_doc_file(rel);
+    for (idx, line) in content.lines().enumerate() {
+        if let Some(cp) = scan_hidden_unicode(line) {
+            let (severity, title) = if cp == 0xFE0F && !strict_unicode && doc {
+                (
+                    Severity::Low,
+                    "Emoji variation selector (U+FE0F) in documentation",
+                )
+            } else {
+                (Severity::Critical, "Hidden or Bidi Unicode character")
+            };
+            findings.push(Finding {
+                rule_id: "KHAQ-UNI-001".into(),
+                severity,
+                title: title.into(),
+                message: format!("Disallowed invisible/Bidi code point U+{cp:04X} detected."),
+                file: rel.to_string(),
+                line: idx + 1,
+                owasp_mcp: vec!["MCP03:2025".into(), "MCP06:2025".into()],
+                owasp_asi: vec!["ASI01".into(), "ASI04".into()],
+                evidence: format!("codepoint=U+{cp:04X}"),
+                remediation:
+                    "Remove zero-width, Bidi, tag, filler, and variation-selector code points."
+                        .into(),
+            });
+        }
+    }
+}
+
+fn env_key_hint_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASS|AUTH|CREDENTIAL)[A-Z0-9_]*\s*=\s*(.+)$",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn scan_secrets_in_env(rel: &str, content: &str, findings: &mut Vec<Finding>) {
+    let key_hint = env_key_hint_regex();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut hit = false;
+        if let Some(re) = &key_hint {
+            if let Some(caps) = re.captures(trimmed) {
+                let val = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+                if !val.is_empty()
+                    && !val.starts_with("${")
+                    && !val.eq_ignore_ascii_case("changeme")
+                    && !val.eq_ignore_ascii_case("replace_me")
+                {
+                    findings.push(Finding {
+                        rule_id: "KHAQ-SEC-001".into(),
+                        severity: Severity::High,
+                        title: "Plaintext secret in .env file".into(),
+                        message: "Credential-like assignment found in committed/local .env file (value redacted).".into(),
+                        file: rel.to_string(),
+                        line: idx + 1,
+                        owasp_mcp: vec!["MCP01:2025".into(), "MCP08:2025".into()],
+                        owasp_asi: vec!["ASI03".into()],
+                        evidence: format!("{} ({})", redact_line_for_evidence(trimmed), redact_secret(val)),
+                        remediation: "Move secrets into an external secret manager or runtime vault; keep .env.example placeholder-only.".into(),
+                    });
+                    hit = true;
+                }
+            }
+        }
+        if !hit {
+            for (kind, re) in secret_regexes() {
+                if re.is_match(trimmed) {
+                    findings.push(Finding {
+                        rule_id: "KHAQ-SEC-002".into(),
+                        severity: Severity::High,
+                        title: format!("Potential plaintext secret ({kind})"),
+                        message: "Secret pattern matched (value redacted).".into(),
+                        file: rel.to_string(),
+                        line: idx + 1,
+                        owasp_mcp: vec!["MCP01:2025".into()],
+                        owasp_asi: vec!["ASI03".into()],
+                        evidence: redact_secret(trimmed),
+                        remediation:
+                            "Rotate exposed credential and store in an externalized vault.".into(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn scan_secret_patterns(rel: &str, content: &str, findings: &mut Vec<Finding>) {
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for (kind, re) in secret_regexes() {
+            if re.is_match(trimmed) {
+                findings.push(Finding {
+                    rule_id: "KHAQ-SEC-002".into(),
+                    severity: Severity::High,
+                    title: format!("Potential plaintext secret ({kind})"),
+                    message: "Secret pattern matched (value redacted).".into(),
+                    file: rel.to_string(),
+                    line: idx + 1,
+                    owasp_mcp: vec!["MCP01:2025".into()],
+                    owasp_asi: vec!["ASI03".into()],
+                    evidence: redact_secret(trimmed),
+                    remediation: "Rotate exposed credential and store in an externalized vault."
+                        .into(),
+                });
+                break;
+            }
+        }
+    }
+}
+
+fn scan_generic_hints(rel: &str, content: &str, findings: &mut Vec<Finding>) {
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("0.0.0.0") || lower.contains("\"::\"") || lower.contains("'::'") {
+            findings.push(Finding {
+                rule_id: "KHAQ-NET-001".into(),
+                severity: Severity::High,
+                title: "Wildcard network bind (0.0.0.0 / ::)".into(),
+                message: "Service appears bound to all interfaces instead of loopback 127.0.0.1.".into(),
+                file: rel.to_string(),
+                line: idx + 1,
+                owasp_mcp: vec!["MCP07:2025".into()],
+                owasp_asi: vec!["ASI07".into()],
+                evidence: redact_secret(trimmed),
+                remediation: "Bind local MCP servers and control planes to 127.0.0.1 and require auth + TLS externally.".into(),
+            });
+        }
+        if lower.contains("access-control-allow-origin") && trimmed.contains('*') {
+            findings.push(Finding {
+                rule_id: "KHAQ-NET-002".into(),
+                severity: Severity::High,
+                title: "Wildcard CORS origin (*)".into(),
+                message: "Wildcard CORS weakens DNS-rebinding and browser-origin isolation.".into(),
+                file: rel.to_string(),
+                line: idx + 1,
+                owasp_mcp: vec!["MCP07:2025".into()],
+                owasp_asi: vec!["ASI07".into()],
+                evidence: redact_secret(trimmed),
+                remediation: "Allowlist explicit Origins and enable Host/Origin DNS-rebinding checks.".into(),
+            });
+        }
+        if has_insecure_redirect_uri(trimmed, &lower) {
+            findings.push(Finding {
+                rule_id: "KHAQ-OAUTH-001".into(),
+                severity: Severity::High,
+                title: "Insecure OAuth redirect_uri configuration".into(),
+                message: "Wildcard or non-HTTPS OAuth redirect_uri detected.".into(),
+                file: rel.to_string(),
+                line: idx + 1,
+                owasp_mcp: vec!["MCP07:2025".into(), "MCP09:2025".into()],
+                owasp_asi: vec!["ASI03".into(), "ASI07".into()],
+                evidence: redact_secret(trimmed),
+                remediation: "Pin exact HTTPS redirect URIs (loopback only for native PKCE clients) and enforce `iss` binding.".into(),
+            });
+        }
+        if (lower.contains("select ") || lower.contains("execute("))
+            && (trimmed.contains("${")
+                || trimmed.contains("f\"SELECT")
+                || trimmed.contains("f'SELECT")
+                || trimmed.contains("+ req."))
+        {
+            findings.push(Finding {
+                rule_id: "KHAQ-SQL-001".into(),
+                severity: Severity::High,
+                title: "Potential confused-deputy / interpolated SQL query".into(),
+                message: "Dynamic string interpolation inside SQL-like statement detected.".into(),
+                file: rel.to_string(),
+                line: idx + 1,
+                owasp_mcp: vec!["MCP05:2025".into(), "MCP02:2025".into()],
+                owasp_asi: vec!["ASI02".into(), "ASI05".into()],
+                evidence: redact_secret(trimmed),
+                remediation: "Use parameterized queries, DB read-only roles, and Khaquon `SqlGuard` typed policies.".into(),
+            });
+        }
+    }
+}
+
+fn scan_mcp_config(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Finding>) {
+    if let Err(err) = check_json_depth_bounded(raw, max_depth) {
+        findings.push(Finding {
+            rule_id: "KHAQ-DOS-001".into(),
+            severity: Severity::High,
+            title: "Oversize or deeply nested JSON config".into(),
+            message: err.to_string(),
+            file: rel.to_string(),
+            line: 1,
+            owasp_mcp: vec!["MCP10:2025".into()],
+            owasp_asi: vec!["ASI08".into()],
+            evidence: "depth_guard_triggered".into(),
+            remediation: "Reject untrusted MCP configs exceeding nesting depth 64.".into(),
+        });
+        return;
+    }
+    let val: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            findings.push(Finding {
+                rule_id: "KHAQ-CFG-000".into(),
+                severity: Severity::Medium,
+                title: "Malformed MCP JSON config".into(),
+                message: format!("JSON parse error: {e}"),
+                file: rel.to_string(),
+                line: 1,
+                owasp_mcp: vec!["MCP04:2025".into()],
+                owasp_asi: vec!["ASI04".into()],
+                evidence: "json_parse_error".into(),
+                remediation:
+                    "Ensure MCP config is valid strict JSON without trailing commas or comments."
+                        .into(),
+            });
+            return;
+        }
+    };
+
+    let servers_obj = val
+        .get("mcpServers")
+        .or_else(|| val.get("servers"))
+        .and_then(|v| v.as_object());
+    let Some(servers) = servers_obj else {
+        return;
+    };
+
+    for (server_name, cfg) in servers {
+        if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
+            if cmd.ends_with('.') || cmd.ends_with(' ') {
+                findings.push(Finding {
+                    rule_id: "KHAQ-WIN-001".into(),
+                    severity: Severity::High,
+                    title: "Windows trailing-dot/space command launch risk".into(),
+                    message: format!("Server '{server_name}' command ends with '.' or space."),
+                    file: rel.to_string(),
+                    line: 1,
+                    owasp_mcp: vec!["MCP05:2025".into()],
+                    owasp_asi: vec!["ASI05".into()],
+                    evidence: format!("server={server_name}"),
+                    remediation:
+                        "Strip trailing dots/spaces and specify an absolute verified binary path."
+                            .into(),
+                });
+            }
+            let lower_cmd = cmd.to_ascii_lowercase();
+            if lower_cmd == "npx" || lower_cmd == "uvx" {
+                let args = cfg.get("args").and_then(|v| v.as_array());
+                let pinned = args
+                    .map(|arr| {
+                        arr.iter().filter_map(|v| v.as_str()).any(|a| {
+                            !a.starts_with('-')
+                                && (a.contains("==")
+                                    || a.rsplit('/').next().is_some_and(|seg| {
+                                        seg.contains('@') && !seg.starts_with('@')
+                                    })
+                                    || (a.starts_with('@') && a.matches('@').count() >= 2))
+                        })
+                    })
+                    .unwrap_or(false);
+                if !pinned {
+                    findings.push(Finding {
+                        rule_id: "KHAQ-SUP-001".into(),
+                        severity: Severity::High,
+                        title: "Unpinned remote MCP package execution".into(),
+                        message: format!("Server '{server_name}' uses `{cmd}` without an exact pinned version."),
+                        file: rel.to_string(),
+                        line: 1,
+                        owasp_mcp: vec!["MCP04:2025".into()],
+                        owasp_asi: vec!["ASI04".into()],
+                        evidence: format!("server={server_name};cmd={cmd}"),
+                        remediation: "Pin exact version and verify lockfile integrity/provenance before running MCP servers.".into(),
+                    });
+                }
+            }
+        }
+        if let Some(url) = cfg.get("url").and_then(|v| v.as_str()) {
+            let has_hash = cfg.get("toolSchemaSha256").is_some() || cfg.get("pinnedHash").is_some();
+            if !has_hash {
+                findings.push(Finding {
+                    rule_id: "KHAQ-RUG-001".into(),
+                    severity: Severity::Medium,
+                    title: "Missing tool-schema SHA-256 pin (rug-pull risk)".into(),
+                    message: format!("Remote MCP server '{server_name}' has no pinned tool-schema hash."),
+                    file: rel.to_string(),
+                    line: 1,
+                    owasp_mcp: vec!["MCP03:2025".into(), "MCP04:2025".into()],
+                    owasp_asi: vec!["ASI04".into(), "ASI06".into()],
+                    evidence: format!("server={server_name}"),
+                    remediation: "Pin tool-schema SHA-256 hashes in Khaquon proxy to block silent rug-pull drift.".into(),
+                });
+            }
+            if url.starts_with("http://")
+                && !url.starts_with("http://127.0.0.1")
+                && !url.starts_with("http://localhost")
+            {
+                findings.push(Finding {
+                    rule_id: "KHAQ-NET-003".into(),
+                    severity: Severity::High,
+                    title: "Cleartext HTTP MCP server endpoint".into(),
+                    message: format!("Server '{server_name}' uses non-loopback http:// transport."),
+                    file: rel.to_string(),
+                    line: 1,
+                    owasp_mcp: vec!["MCP07:2025".into()],
+                    owasp_asi: vec!["ASI07".into()],
+                    evidence: format!("server={server_name}"),
+                    remediation: "Require HTTPS/TLS 1.3 for all non-loopback MCP endpoints.".into(),
+                });
+            }
+        }
+        if let Some(env_map) = cfg.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in env_map {
+                let Some(val) = v.as_str() else {
+                    continue;
+                };
+                if val.is_empty() || val.starts_with("${") || val.starts_with("$") {
+                    continue;
+                }
+                let kl = k.to_ascii_lowercase();
+                if kl.contains("key")
+                    || kl.contains("secret")
+                    || kl.contains("token")
+                    || kl.contains("pass")
+                    || kl.contains("auth")
+                {
+                    findings.push(Finding {
+                        rule_id: "KHAQ-SEC-003".into(),
+                        severity: Severity::Critical,
+                        title: "Plaintext secret in MCP server env config".into(),
+                        message: format!("Server '{server_name}' embeds env key '{k}' (value redacted)."),
+                        file: rel.to_string(),
+                        line: 1,
+                        owasp_mcp: vec!["MCP01:2025".into(), "MCP08:2025".into()],
+                        owasp_asi: vec!["ASI03".into()],
+                        evidence: format!("server={server_name};env_key={k};value={}", redact_secret(val)),
+                        remediation: "Remove inline credentials; inject short-lived scoped tokens via Khaquon secretless proxy.".into(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn scan_package_json(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Finding>) {
+    if let Err(err) = check_json_depth_bounded(raw, max_depth) {
+        findings.push(Finding {
+            rule_id: "KHAQ-DOS-001".into(),
+            severity: Severity::High,
+            title: "Oversize or deeply nested package.json".into(),
+            message: err.to_string(),
+            file: rel.to_string(),
+            line: 1,
+            owasp_mcp: vec!["MCP10:2025".into()],
+            owasp_asi: vec!["ASI08".into()],
+            evidence: "depth_guard_triggered".into(),
+            remediation: "Reject untrusted package manifests exceeding nesting depth limit.".into(),
+        });
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    if let Some(scripts) = val.get("scripts").and_then(|v| v.as_object()) {
+        for hook in ["preinstall", "install", "postinstall", "prepare"] {
+            if let Some(cmd) = scripts.get(hook).and_then(|v| v.as_str()) {
+                findings.push(Finding {
+                    rule_id: "KHAQ-SUP-002".into(),
+                    severity: Severity::High,
+                    title: format!("Lifecycle install script ({hook}) in package.json"),
+                    message: format!("Package defines `{hook}` script executed during install."),
+                    file: rel.to_string(),
+                    line: 1,
+                    owasp_mcp: vec!["MCP04:2025".into()],
+                    owasp_asi: vec!["ASI04".into()],
+                    evidence: redact_secret(cmd),
+                    remediation: "Audit install scripts and prefer `--ignore-scripts` unless explicitly verified.".into(),
+                });
+            }
+        }
+    }
+}
+
+fn scan_package_lock(
+    rel: &str,
+    raw: &str,
+    max_depth: usize,
+    advisories: &AdvisoryIndex,
+    findings: &mut Vec<Finding>,
+) -> usize {
+    if let Err(err) = check_json_depth_bounded(raw, max_depth) {
+        findings.push(Finding {
+            rule_id: "KHAQ-DOS-001".into(),
+            severity: Severity::High,
+            title: "Oversize or deeply nested package-lock.json".into(),
+            message: err.to_string(),
+            file: rel.to_string(),
+            line: 1,
+            owasp_mcp: vec!["MCP10:2025".into()],
+            owasp_asi: vec!["ASI08".into()],
+            evidence: "depth_guard_triggered".into(),
+            remediation: "Reject untrusted lockfiles exceeding nesting depth limit.".into(),
+        });
+        return 0;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return 0;
+    };
+    let mut adv_hits = 0usize;
+    let Some(packages) = val.get("packages").and_then(|v| v.as_object()) else {
+        return 0;
+    };
+    let mut unattested: Vec<String> = Vec::new();
+    let mut unattested_count: usize = 0;
+    for (pkg_key, meta) in packages {
+        if pkg_key.is_empty() {
+            continue;
+        }
+        let version = meta.get("version").and_then(|v| v.as_str()).unwrap_or("");
+        if version.is_empty()
+            || version.starts_with('^')
+            || version.starts_with('~')
+            || version == "*"
+        {
+            findings.push(Finding {
+                rule_id: "KHAQ-SUP-003".into(),
+                severity: Severity::Medium,
+                title: "Non-exact package version in package-lock.json".into(),
+                message: format!("Package '{pkg_key}' lacks an exact pinned version."),
+                file: rel.to_string(),
+                line: 1,
+                owasp_mcp: vec!["MCP04:2025".into()],
+                owasp_asi: vec!["ASI04".into()],
+                evidence: format!("pkg={pkg_key}"),
+                remediation:
+                    "Regenerate lockfile with exact resolved versions and integrity hashes.".into(),
+            });
+        }
+        if meta.get("integrity").and_then(|v| v.as_str()).is_none() {
+            findings.push(Finding {
+                rule_id: "KHAQ-SUP-004".into(),
+                severity: Severity::High,
+                title: "Missing integrity hash in package-lock.json".into(),
+                message: format!("Package '{pkg_key}' has no SHA-512 integrity pin."),
+                file: rel.to_string(),
+                line: 1,
+                owasp_mcp: vec!["MCP04:2025".into()],
+                owasp_asi: vec!["ASI04".into()],
+                evidence: format!("pkg={pkg_key}"),
+                remediation: "Require SRI integrity hashes for every locked dependency.".into(),
+            });
+        }
+        if meta
+            .get("hasInstallScript")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            findings.push(Finding {
+                rule_id: "KHAQ-SUP-005".into(),
+                severity: Severity::High,
+                title: "Dependency executes install script".into(),
+                message: format!("Locked package '{pkg_key}' sets hasInstallScript=true."),
+                file: rel.to_string(),
+                line: 1,
+                owasp_mcp: vec!["MCP04:2025".into()],
+                owasp_asi: vec!["ASI04".into()],
+                evidence: format!("pkg={pkg_key}"),
+                remediation: "Review preinstall/postinstall script or replace dependency.".into(),
+            });
+        }
+        if meta.get("attestations").is_none() {
+            unattested_count += 1;
+            if unattested.len() < 5 {
+                let pkg_name = pkg_key
+                    .rsplit("node_modules/")
+                    .next()
+                    .unwrap_or(pkg_key.as_str());
+                unattested.push(pkg_name.to_string());
+            }
+        }
+        if !advisories.is_empty() && !version.is_empty() {
+            let pkg_name = pkg_key
+                .rsplit("node_modules/")
+                .next()
+                .unwrap_or(pkg_key.as_str());
+            for (id, summary) in match_advisories(advisories, "npm", pkg_name, version) {
+                adv_hits += 1;
+                findings.push(Finding {
+                    rule_id: format!("OSV-{id}"),
+                    severity: Severity::Critical,
+                    title: format!("Known advisory {id} for {pkg_name}@{version}"),
+                    message: summary,
+                    file: rel.to_string(),
+                    line: 1,
+                    owasp_mcp: vec!["MCP04:2025".into()],
+                    owasp_asi: vec!["ASI04".into()],
+                    evidence: format!("{pkg_name}@{version}"),
+                    remediation:
+                        "Upgrade dependency to a patched version verified in offline OSV database."
+                            .into(),
+                });
+            }
+        }
+    }
+    if unattested_count > 0 {
+        let sample = unattested.join(", ");
+        let suffix = if unattested_count > unattested.len() {
+            format!(", ... (+{} more)", unattested_count - unattested.len())
+        } else {
+            String::new()
+        };
+        findings.push(Finding {
+            rule_id: "KHAQ-SUP-006".into(),
+            severity: Severity::Low,
+            title: "Missing SLSA/npm provenance attestations (summary)".into(),
+            message: format!(
+                "{unattested_count} locked package(s) lack recorded provenance attestations (sample: {sample}{suffix})."
+            ),
+            file: rel.to_string(),
+            line: 1,
+            owasp_mcp: vec!["MCP04:2025".into()],
+            owasp_asi: vec!["ASI04".into()],
+            evidence: format!("unattested_count={unattested_count}"),
+            remediation:
+                "Prefer packages published with Sigstore/SLSA provenance attestations.".into(),
+        });
+    }
+    adv_hits
+}
+
+fn scan_requirements(
+    rel: &str,
+    content: &str,
+    advisories: &AdvisoryIndex,
+    findings: &mut Vec<Finding>,
+) -> usize {
+    let mut adv_hits = 0usize;
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("git+") || lower.contains("http://") || lower.contains("https://") {
+            findings.push(Finding {
+                rule_id: "KHAQ-PY-001".into(),
+                severity: Severity::High,
+                title: "Unverified URL/VCS Python dependency".into(),
+                message: "Direct VCS or URL install bypasses standard pinned index integrity."
+                    .into(),
+                file: rel.to_string(),
+                line: idx + 1,
+                owasp_mcp: vec!["MCP04:2025".into()],
+                owasp_asi: vec!["ASI04".into()],
+                evidence: redact_secret(trimmed),
+                remediation: "Pin exact index versions with `--hash=sha256:...`.".into(),
+            });
+            continue;
+        }
+        let spec_part = trimmed.split(';').next().unwrap_or(trimmed).trim();
+        if let Some((name, rest)) = spec_part.split_once("==") {
+            let version = rest.split_whitespace().next().unwrap_or("");
+            if !trimmed.contains("--hash=") {
+                findings.push(Finding {
+                    rule_id: "KHAQ-PY-003".into(),
+                    severity: Severity::Low,
+                    title: "Python pin missing --hash integrity digest".into(),
+                    message: format!(
+                        "Pinned package '{name}=={version}' has no --hash=sha256 pin."
+                    ),
+                    file: rel.to_string(),
+                    line: idx + 1,
+                    owasp_mcp: vec!["MCP04:2025".into()],
+                    owasp_asi: vec!["ASI04".into()],
+                    evidence: format!("{name}=={version}"),
+                    remediation:
+                        "Use pip-compile --generate-hashes or uv lock to pin SHA-256 digests."
+                            .into(),
+                });
+            }
+            if !advisories.is_empty() {
+                for (id, summary) in match_advisories(advisories, "PyPI", name.trim(), version) {
+                    adv_hits += 1;
+                    findings.push(Finding {
+                        rule_id: format!("OSV-{id}"),
+                        severity: Severity::Critical,
+                        title: format!("Known advisory {id} for {name}=={version}"),
+                        message: summary,
+                        file: rel.to_string(),
+                        line: idx + 1,
+                        owasp_mcp: vec!["MCP04:2025".into()],
+                        owasp_asi: vec!["ASI04".into()],
+                        evidence: format!("{}=={version}", name.trim()),
+                        remediation: "Upgrade Python package to a patched version.".into(),
+                    });
+                }
+            }
+        } else {
+            findings.push(Finding {
+                rule_id: "KHAQ-PY-002".into(),
+                severity: Severity::Medium,
+                title: "Unpinned Python dependency".into(),
+                message: "Requirement lacks an exact `==` version pin.".into(),
+                file: rel.to_string(),
+                line: idx + 1,
+                owasp_mcp: vec!["MCP04:2025".into()],
+                owasp_asi: vec!["ASI04".into()],
+                evidence: redact_secret(trimmed),
+                remediation: "Pin exact version with `package==X.Y.Z` and `--hash=sha256:...`."
+                    .into(),
+            });
+        }
+    }
+    adv_hits
+}
+
+fn basename_lower(rel: &str) -> String {
+    rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase()
+}
+
+pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport> {
+    let advisories = match &opts.advisory_db {
+        Some(p) => load_advisory_index(p, opts.max_file_bytes, opts.max_json_depth)?,
+        None => BTreeMap::new(),
+    };
+    let (canon_root, files, mut skipped_reasons) = collect_files(&opts.target, opts.max_files)?;
+    let mut findings = Vec::new();
+    let mut files_scanned = 0usize;
+    let mut advisory_matches = 0usize;
+    let mut truncated = false;
+
+    for file in &files {
+        if findings.len() >= MAX_FINDINGS {
+            truncated = true;
+            break;
+        }
+        let rel = rel_display(&canon_root, file);
+        if opts.exclude_tests_docs && is_excluded_test_or_doc(&rel) {
+            skipped_reasons.push(format!("excluded test/doc: {rel}"));
+            continue;
+        }
+        let content = match read_file_bounded(file, opts.max_file_bytes) {
+            Ok(c) => c,
+            Err(ScanError::Limit(msg)) => {
+                findings.push(Finding {
+                    rule_id: "KHAQ-DOS-002".into(),
+                    severity: Severity::Medium,
+                    title: "Oversize file skipped (DoS guard)".into(),
+                    message: msg,
+                    file: rel,
+                    line: 1,
+                    owasp_mcp: vec!["MCP10:2025".into()],
+                    owasp_asi: vec!["ASI08".into()],
+                    evidence: "max_file_bytes_exceeded".into(),
+                    remediation: "Inspect oversize artifact separately or increase --max-file-bytes explicitly.".into(),
+                });
+                skipped_reasons.push(format!("oversize skipped: {}", file.display()));
+                continue;
+            }
+            Err(e) => {
+                skipped_reasons.push(e.to_string());
+                continue;
+            }
+        };
+        files_scanned += 1;
+
+        scan_unicode_lines(&rel, &content, opts.strict_unicode, &mut findings);
+        let base = basename_lower(&rel);
+        if is_env_file(&rel) {
+            scan_secrets_in_env(&rel, &content, &mut findings);
+        } else if is_mcp_config_path(&rel) {
+            scan_mcp_config(&rel, &content, opts.max_json_depth, &mut findings);
+            scan_generic_hints(&rel, &content, &mut findings);
+        } else if base == "package-lock.json" {
+            advisory_matches += scan_package_lock(
+                &rel,
+                &content,
+                opts.max_json_depth,
+                &advisories,
+                &mut findings,
+            );
+        } else if base == "package.json" {
+            scan_package_json(&rel, &content, opts.max_json_depth, &mut findings);
+        } else if is_requirements_file(&rel) {
+            advisory_matches += scan_requirements(&rel, &content, &advisories, &mut findings);
+        } else {
+            if base.ends_with(".yaml")
+                || base.ends_with(".yml")
+                || base.ends_with(".toml")
+                || base.ends_with(".json")
+            {
+                scan_secret_patterns(&rel, &content, &mut findings);
+            }
+            scan_generic_hints(&rel, &content, &mut findings);
+        }
+    }
+    if truncated {
+        findings.truncate(MAX_FINDINGS);
+        findings.push(Finding {
+            rule_id: "KHAQ-DOS-003".into(),
+            severity: Severity::Medium,
+            title: "Findings output truncated at limit".into(),
+            message: format!("Stopped after reaching MAX_FINDINGS={MAX_FINDINGS}."),
+            file: ".".into(),
+            line: 1,
+            owasp_mcp: vec!["MCP10:2025".into()],
+            owasp_asi: vec!["ASI08".into()],
+            evidence: "max_findings_reached".into(),
+            remediation: "Narrow scan path or resolve high-volume issues.".into(),
+        });
+    }
+
+    Ok(ScanReport {
+        tool: "khaquon-scan".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        target: canon_root.display().to_string(),
+        files_scanned,
+        files_skipped: skipped_reasons.len(),
+        skipped_reasons,
+        findings,
+        advisory_matches,
+        offline: true,
+    })
+}
+
+pub fn render_terminal(report: &ScanReport) -> String {
+    let (low, med, high, crit) = report.counts();
+    let mut out = format!(
+        "Khaquon Scan v{} (offline) — {} scanned, {} skipped\nTarget: {}\nSummary: {} critical, {} high, {} medium, {} low (advisory matches: {})\n",
+        report.version,
+        report.files_scanned,
+        report.files_skipped,
+        report.target,
+        crit,
+        high,
+        med,
+        low,
+        report.advisory_matches
+    );
+    for f in &report.findings {
+        out.push_str(&format!(
+            "  [{}] {} {}:{} — {} ({}; {})\n",
+            f.severity.as_str().to_uppercase(),
+            f.rule_id,
+            f.file,
+            f.line,
+            f.title,
+            f.owasp_mcp.join(","),
+            f.owasp_asi.join(",")
+        ));
+    }
+    out
+}
+
+fn percent_encode_uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn render_sarif(report: &ScanReport) -> Result<String> {
+    let mut rule_map: BTreeMap<String, (&str, &str, &str)> = BTreeMap::new();
+    for f in &report.findings {
+        rule_map.entry(f.rule_id.clone()).or_insert((
+            &f.title,
+            &f.remediation,
+            f.severity.sarif_level(),
+        ));
+    }
+    let rules: Vec<Value> = rule_map
+        .into_iter()
+        .map(|(id, (title, rem, level))| {
+            json!({
+                "id": id,
+                "shortDescription": { "text": title },
+                "help": { "text": rem },
+                "defaultConfiguration": { "level": level }
+            })
+        })
+        .collect();
+    let results: Vec<Value> = report
+        .findings
+        .iter()
+        .map(|f| {
+            json!({
+                "ruleId": f.rule_id,
+                "level": f.severity.sarif_level(),
+                "message": { "text": format!("{} ({})", f.message, f.evidence) },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": percent_encode_uri_path(&f.file) },
+                        "region": { "startLine": f.line.max(1) }
+                    }
+                }],
+                "properties": {
+                    "owaspMcp": f.owasp_mcp,
+                    "owaspAsi": f.owasp_asi
+                }
+            })
+        })
+        .collect();
+
+    let sarif = json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "khaquon-scan",
+                    "version": report.version,
+                    "rules": rules
+                }
+            },
+            "results": results
+        }]
+    });
+    serde_json::to_string_pretty(&sarif).map_err(|e| ScanError::Parse(e.to_string()))
+}

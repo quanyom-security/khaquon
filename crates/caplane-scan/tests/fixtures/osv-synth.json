@@ -1,0 +1,22 @@
+[
+  {
+    "id": "GHSA-SYNTH-0001",
+    "summary": "Synthetic advisory for vuln-pkg fixture",
+    "affected": [
+      {
+        "package": { "ecosystem": "npm", "name": "vuln-pkg" },
+        "versions": ["1.2.3"]
+      }
+    ]
+  },
+  {
+    "id": "GHSA-SYNTH-0002",
+    "summary": "Synthetic advisory for requests fixture",
+    "affected": [
+      {
+        "package": { "ecosystem": "PyPI", "name": "requests" },
+        "versions": ["2.31.0"]
+      }
+    ]
+  }
+]
