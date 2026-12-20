@@ -2,43 +2,56 @@
 
 Local-first, fail-closed security plane for MCP servers, AI agents, and tool-execution pipelines.
 
-> **Security honesty:** Khaquon does **not** claim "100% secure" or "zero risk". Every guarantee is bounded, documented in `docs/THREAT_MODEL.md`, and tracked in `CLAIMS.md` with honest maturity tags (`VERIFIED`, `PARTIAL`, `UNVERIFIED`, `STUBBED`, `PLANNED`). All crates enforce `[workspace.lints.rust] unsafe_code = "forbid"`.
+> **Security honesty:** Khaquon does **not** claim "100% secure" or "zero risk". Every guarantee is bounded and documented in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), with measurements in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and control mappings in [docs/COMPLIANCE_MAPPING.md](docs/COMPLIANCE_MAPPING.md). All workspace crates are licensed **Apache-2.0** and enforce `[workspace.lints.rust] unsafe_code = "forbid"`.
 
 ## 5-Minute Quickstart
 
-```bash
-# 1. Verify workspace & run tests
-cargo test --workspace
+Start with `caplane-scan` (offline-first scanner, CycloneDX 1.7 CBOM, and skill verifier), then verify the core policy engine and offline receipt verifier:
 
-# 2. Run the offline-first scanner self-test (Apache-2.0)
+```bash
+# 1. Run the offline-first scanner self-test (Apache-2.0)
 cargo run -p caplane-scan -- self-test
 
-# 3. Scan a directory and emit SARIF 2.1.0
-cargo run -p caplane-scan -- scan crates/caplane-scan/tests/fixtures --format sarif --fail-on high
+# 2. Scan a repository and emit SARIF 2.1.0 (UTF-8 without BOM via --output)
+cargo run -p caplane-scan -- scan crates/caplane-scan/tests/fixtures --format sarif --fail-on high --output scan.sarif
 
-# 4. Generate a CycloneDX 1.7 CBOM (static heuristic)
-cargo run -p caplane-scan -- cbom crates --format json
+# 3. Generate a CycloneDX 1.7 CBOM (static heuristic)
+cargo run -p caplane-scan -- cbom crates --output cbom.json
 
-# 5. Start the local loopback control-plane UI (127.0.0.1:8484)
+# 4. Verify an agent skill / instruction file before loading it
+cargo run -p caplane-scan -- verify-skill path/to/SKILL.md
+
+# 5. Run the full workspace test suite (caplane-core, caplane-receipts, and all crates)
+cargo test --workspace
+
+# 6. Experimental/alpha: start the local loopback control-plane UI (127.0.0.1:8484)
 cargo run -p caplane-server -- serve --bind 127.0.0.1:8484
 ```
 
+### Scanner Noise-Reduction Flags
+- `--exclude-tests-docs` (opt-in): skips `docs/`, `tests/`, `__tests__/`, `i18n/`, and `README.md` while recording every skipped path in `skipped_reasons`.
+- `--strict-unicode` (opt-in): promotes standalone `U+FE0F` emoji variation selectors in docs back to `Critical`. Bidi controls (`U+202E`, `U+061C`, etc.), tag characters (`U+E0000..=U+E007F`), and zero-width characters remain `Critical` everywhere.
+- `--output <file>`: writes clean UTF-8 without BOM (safer than shell redirection on Windows/PowerShell).
+
 ## Workspace Crates & Honest Maturity Matrix
 
-| Crate | Purpose | License | Local Status |
+| Crate | Purpose | License | Maturity / Local Status |
 |---|---|---|---|
-| `caplane-core` | Strict JSON canonicalizer, typed `ArgSchema` (`PathWithinRoot`, `UrlAllowlist`, `SqlGuard`, `BoundedInt`, `EnumSet`), hidden-Unicode hygiene, per-session taint/temporal `Gate`, `KillSwitch` | UNLICENSED (pre-release) | `VERIFIED` (local, 79 tests) |
-| `caplane-receipts` | Ed25519 hash-chained `ReceiptEnvelope` V1 & `ReceiptV2`, checkpoints, trust bundles, Merkle roots with size binding, `caplane-verify` offline CLI | UNLICENSED (pre-release) | `VERIFIED` (local, 43 tests; `ML-DSA-65` is `STUBBED`) |
-| `caplane-scan` | Offline-first MCP/config/supply-chain scanner, CycloneDX 1.7 CBOM, `verify-skill`, `verify-receipts`, `self-test` | Apache-2.0 | `VERIFIED` (local, 7 tests; `--online-osv` disabled) |
-| `caplane-proxy` | Stateless `2026-07-28` MCP proxy (stdio + loopback Streamable HTTP), PKCE S256, EdDSA JWT, DNS-rebinding guard, vault `env_clear()`, tool pinning, single-use approvals, circuit breaker, memory screen, SSRF-safe HMAC webhooks, V2 receipt chaining + SIEM/OTel | UNLICENSED (pre-release) | `VERIFIED` (local, 5 tests; `SPIFFE` is `STUBBED`) |
-| `caplane-sandbox` | `SandboxBackend` trait, fail-closed `enforce_min_isolation`, argv/egress validation, Wasmtime (`--features wasm`) & Firecracker/KVM (`--features kvm`) adapters | UNLICENSED (pre-release) | `VERIFIED` config/gates; live Firecracker boot `UNVERIFIED` |
-| `caplane-policy-gen` | Least-privilege typed policy diff generator from verified signed shadow `ReceiptV2` JSONL (human review required) | UNLICENSED (pre-release) | `VERIFIED` (local, 1 test) |
-| `caplane-server` | `khaquon serve` loopback control-plane UI/API (zero CDN, zero `innerHTML`, strict CSP, RBAC, hashed `khq_` keys, `HttpOnly; SameSite=Strict` cookies, CSRF, compliance exports) | UNLICENSED (pre-release) | `VERIFIED` (local, 1 test) |
-| `caplane-bench` | Reproducible end-to-end loopback HTTP & in-process pipeline benchmark | UNLICENSED (pre-release) | Local measurement tool (see `docs/BENCHMARKS.md`) |
+| `caplane-scan` | Offline-first MCP/config/supply-chain scanner (`scan`), CycloneDX 1.7 CBOM (`cbom`), `verify-skill`, `verify-receipts`, `self-test` | Apache-2.0 | **Ready for local triage** (`20` tests; `--online-osv` disabled by default; dogfooded across 4 public MCP repos) |
+| `caplane-core` | Strict JSON canonicalizer, typed `ArgSchema` (`PathWithinRoot`, `UrlAllowlist`, `SqlGuard`, `BoundedInt`, `EnumSet`), hidden-Unicode hygiene, per-session taint/temporal `Gate`, `KillSwitch` | Apache-2.0 | **Core library** (`79` tests) |
+| `caplane-receipts` | Ed25519 hash-chained `ReceiptEnvelope` V1 & `ReceiptV2`, checkpoints, trust bundles, Merkle roots with size binding, `caplane-verify` offline CLI | Apache-2.0 | **Core library** (`43` tests; `ML-DSA-65` is `STUBBED`) |
+| `caplane-proxy` | Stateless `2026-07-28` MCP proxy (stdio + loopback Streamable HTTP), PKCE S256, EdDSA JWT, DNS-rebinding guard, vault `env_clear()`, tool pinning, single-use approvals, circuit breaker, memory screen, SSRF-safe HMAC webhooks, V2 receipt chaining + SIEM/OTel | Apache-2.0 | **Experimental / Alpha** (`caplane-proxy enforce`; `16` tests; `SPIFFE` is `STUBBED`) |
+| `caplane-sandbox` | `SandboxBackend` trait, fail-closed `enforce_min_isolation`, argv/egress validation, Wasmtime (`--features wasm`) & Firecracker/KVM (`--features kvm`) adapters | Apache-2.0 | **Experimental / Alpha** (`4` tests; config/gates tested; live Firecracker guest boot **`UNVERIFIED`**) |
+| `caplane-policy-gen` | Least-privilege typed policy diff generator from verified signed shadow `ReceiptV2` JSONL (human review required) | Apache-2.0 | **Experimental / Alpha** (`9` tests) |
+| `caplane-server` | `khaquon serve` loopback control-plane UI/API (zero CDN, zero `innerHTML`, strict CSP, RBAC, hashed `khq_` keys, `HttpOnly; SameSite=Strict` cookies, CSRF, compliance exports) | Apache-2.0 | **Experimental / Alpha** (`16` tests) |
+| `caplane-bench` | Reproducible end-to-end loopback HTTP & in-process pipeline benchmark | Apache-2.0 | Local measurement tool (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)) |
 
 ## External Gates Before Production Release
-- Independent third-party penetration test and cross-vendor audit (local audits `AUDIT-023..027` carry a same-family review caveat).
+- Independent third-party penetration test and cross-vendor security audit (internal reviews are not independent third-party audits).
 - FIPS-validated `ML-DSA-65` module + NIST KATs (currently fail-closed stub).
-- Live Firecracker/libkrun guest boot test with signed kernel/rootfs artifacts (WSL `/dev/kvm` is rw; VMM/artifacts absent).
-- Dependency advisory/license scanning (`cargo-audit`, `cargo-deny`, `cargo-fuzz`, `semgrep` not installed locally).
-- SOC 2 Type II attestation / external production deployment validation.
+- Live Firecracker/libkrun guest boot test with signed kernel/rootfs artifacts (currently `UNVERIFIED`).
+- Continuous fuzzing (`cargo-fuzz`) and broader SAST (`semgrep`) coverage; `cargo-audit` / `cargo-deny` configs are included in `.cargo/audit.toml` and `deny.toml` (with `RUSTSEC-2026-0620` documented ignore for nightly AVX-512 builds on `curve25519-dalek 4.1.3`).
+- SOC 2 Type II attestation and external production deployment validation.
+
+## License
+Licensed under the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)).
