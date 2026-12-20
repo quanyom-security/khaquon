@@ -767,3 +767,149 @@ fn exclude_tests_docs_skips_singular_test_dir_and_test_spec_files() {
     files.sort();
     assert_eq!(files, vec!["src/sub/app.ts", "src/sub/contest.rs"]);
 }
+
+#[test]
+fn sec_002_exempts_env_refs_and_gitleaks_cfg_but_flags_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf_dir = dir.path().join(".github/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let fake_literal_tok = ["ghp_", "A1B2C3D4E5F6G7H8I9J0K1L2"].join("");
+    let fake_pem = ["-----BEGIN ", "PRIVATE KEY-----"].join("");
+    fs::write(
+        wf_dir.join("release.yml"),
+        format!(
+            concat!(
+                "env:\n",
+                "  'x-api-key': process.env.ANTHROPIC_API_KEY\n",
+                "  api_key: os.environ.get('API_KEY')\n",
+                "  token: \"${{{{ secrets.GITHUB_TOKEN }}}}\"\n",
+                "  server-password: MAVEN_PASSWORD\n",
+                "  setup_token: SETUP_AUTH_TOKEN\n",
+                "  actions_token: ACTIONS_ID_TOKEN\n",
+                "  secret: {lit}\n",
+                "  pem: {pem}\n",
+            ),
+            lit = fake_literal_tok,
+            pem = fake_pem,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".gitleaks.toml"),
+        format!("regex = '{fake_pem}'\n"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app.yaml"),
+        "api_key: hardcoded_secret_value_12345\n",
+    )
+    .unwrap();
+
+    let report = run_scan(&ScanOptions {
+        target: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let sec2: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "KHAQ-SEC-002")
+        .collect();
+    let mut hits: Vec<(&str, usize)> = sec2.iter().map(|f| (f.file.as_str(), f.line)).collect();
+    hits.sort();
+    assert_eq!(
+        hits,
+        vec![
+            (".github/workflows/release.yml", 8),
+            (".github/workflows/release.yml", 9),
+            ("app.yaml", 1),
+        ]
+    );
+    let dumped = serde_json::to_string(&report).unwrap();
+    assert!(!dumped.contains(&fake_literal_tok));
+    assert!(!dumped.contains("hardcoded_secret_value_12345"));
+}
+
+#[test]
+fn sup_003_004_skip_workspace_links_but_flag_non_link_deps() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package-lock.json"),
+        r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "version": "1.0.0" },
+    "node_modules/@scope/local-ws": { "resolved": "packages/local-ws", "link": true },
+    "node_modules/unpinned-real": { "version": "^1.2.3" },
+    "node_modules/pinned-ok": { "version": "1.2.3", "integrity": "sha512-abc" }
+  }
+}"#,
+    )
+    .unwrap();
+    let report = run_scan(&ScanOptions {
+        target: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+    let sup34: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| matches!(f.rule_id.as_str(), "KHAQ-SUP-003" | "KHAQ-SUP-004"))
+        .map(|f| (f.rule_id.as_str(), f.evidence.as_str()))
+        .collect();
+    assert_eq!(
+        sup34,
+        vec![
+            ("KHAQ-SUP-003", "pkg=node_modules/unpinned-real"),
+            ("KHAQ-SUP-004", "pkg=node_modules/unpinned-real"),
+        ]
+    );
+}
+
+#[test]
+fn sql_001_requires_sql_clause_syntax_with_interpolation() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("queries.ts"),
+        concat!(
+            "const ui1 = `Select page ${id} first, then continue`;\n",
+            "const ui2 = `Please select ${count} items`;\n",
+            "const cmd = `sudo xcode-select -s /Applications/Xcode_${ver}.app`;\n",
+            "const rx = `(?<!${w})execute(?!${w})`;\n",
+            "const q1 = `SELECT * FROM users WHERE id = ${id}`;\n",
+            "const q2 = `INSERT INTO logs VALUES (${msg})`;\n",
+            "const q3 = `UPDATE users SET name = ${name} WHERE id = 1`;\n",
+            "const q4 = `DELETE FROM sessions WHERE sid = ${sid}`;\n",
+            "const safe = `SELECT * FROM users WHERE id = $1`;\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("queries.py"),
+        "q = f\"SELECT value FROM oauth WHERE {row}\"\n",
+    )
+    .unwrap();
+    let report = run_scan(&ScanOptions {
+        target: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut hits: Vec<(&str, usize)> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "KHAQ-SQL-001")
+        .map(|f| (f.file.as_str(), f.line))
+        .collect();
+    hits.sort();
+    assert_eq!(
+        hits,
+        vec![
+            ("queries.py", 1),
+            ("queries.ts", 5),
+            ("queries.ts", 6),
+            ("queries.ts", 7),
+            ("queries.ts", 8),
+        ]
+    );
+}

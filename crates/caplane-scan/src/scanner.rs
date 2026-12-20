@@ -367,29 +367,118 @@ fn scan_secrets_in_env(rel: &str, content: &str, findings: &mut Vec<Finding>) {
     }
 }
 
+fn sql_clause_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:select\s+.+\s+from\s+|insert\s+into\s+|update\s+[a-z0-9_."`\[\]]+\s+set\s+|delete\s+from\s+)"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn is_ci_workflow_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.contains(".github/workflows/") && (lower.ends_with(".yml") || lower.ends_with(".yaml"))
+}
+
+fn is_uppercase_env_name(val: &str) -> bool {
+    val.contains('_')
+        && val.bytes().any(|b| b.is_ascii_uppercase())
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_benign_generic_secret_ref(rel: &str, trimmed: &str, re: &Regex) -> bool {
+    let Some(caps) = re.captures(trimmed) else {
+        return false;
+    };
+    let Some(m) = caps.get(1) else {
+        return false;
+    };
+    let val = m.as_str().trim();
+    // Inspect the raw RHS right after `:` or `=` (starting at the first quote or token)
+    let after_sep = &trimmed[..m.start()];
+    let sep_pos = after_sep.rfind([':', '=']);
+    let rhs = sep_pos.map(|p| trimmed[p + 1..].trim()).unwrap_or(val);
+    let rhs_unquoted = rhs
+        .strip_prefix('"')
+        .or_else(|| rhs.strip_prefix('\''))
+        .unwrap_or(rhs);
+
+    if rhs.starts_with("process.env.")
+        || rhs.starts_with("os.environ.")
+        || rhs.starts_with("os.environ[")
+        || rhs.starts_with("os.getenv(")
+        || rhs_unquoted.starts_with("${{ secrets.")
+        || rhs_unquoted.starts_with("${{ env.")
+        || rhs_unquoted.starts_with("${secrets.")
+    {
+        return true;
+    }
+    let quoted = rhs.starts_with('"') || rhs.starts_with('\'');
+    !quoted
+        && (val.starts_with("SETUP_")
+            || val.starts_with("ACTIONS_")
+            || (is_ci_workflow_path(rel) && is_uppercase_env_name(val)))
+}
+
+fn has_interpolated_sql(trimmed: &str, lower: &str) -> bool {
+    let Some(re) = sql_clause_regex() else {
+        return false;
+    };
+    if !re.is_match(trimmed) {
+        return false;
+    }
+    let has_py_fstring = [
+        "f\"select",
+        "f'select",
+        "f\"insert",
+        "f'insert",
+        "f\"update",
+        "f'update",
+        "f\"delete",
+        "f'delete",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    trimmed.contains("${") || has_py_fstring || trimmed.contains("+ req.")
+}
+
 fn scan_secret_patterns(rel: &str, content: &str, findings: &mut Vec<Finding>) {
+    let is_gitleaks_cfg = basename_lower(rel) == ".gitleaks.toml";
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         for (kind, re) in secret_regexes() {
-            if re.is_match(trimmed) {
-                findings.push(Finding {
-                    rule_id: "KHAQ-SEC-002".into(),
-                    severity: Severity::High,
-                    title: format!("Potential plaintext secret ({kind})"),
-                    message: "Secret pattern matched (value redacted).".into(),
-                    file: rel.to_string(),
-                    line: idx + 1,
-                    owasp_mcp: vec!["MCP01:2025".into()],
-                    owasp_asi: vec!["ASI03".into()],
-                    evidence: redact_secret(trimmed),
-                    remediation: "Rotate exposed credential and store in an externalized vault."
-                        .into(),
-                });
-                break;
+            if is_gitleaks_cfg
+                && (*kind == "private-key-header" || *kind == "generic-secret-assign")
+            {
+                continue;
             }
+            if !re.is_match(trimmed) {
+                continue;
+            }
+            if *kind == "generic-secret-assign" && is_benign_generic_secret_ref(rel, trimmed, re) {
+                continue;
+            }
+            findings.push(Finding {
+                rule_id: "KHAQ-SEC-002".into(),
+                severity: Severity::High,
+                title: format!("Potential plaintext secret ({kind})"),
+                message: "Secret pattern matched (value redacted).".into(),
+                file: rel.to_string(),
+                line: idx + 1,
+                owasp_mcp: vec!["MCP01:2025".into()],
+                owasp_asi: vec!["ASI03".into()],
+                evidence: redact_secret(trimmed),
+                remediation: "Rotate exposed credential and store in an externalized vault.".into(),
+            });
+            break;
         }
     }
 }
@@ -440,12 +529,7 @@ fn scan_generic_hints(rel: &str, content: &str, findings: &mut Vec<Finding>) {
                 remediation: "Pin exact HTTPS redirect URIs (loopback only for native PKCE clients) and enforce `iss` binding.".into(),
             });
         }
-        if (lower.contains("select ") || lower.contains("execute("))
-            && (trimmed.contains("${")
-                || trimmed.contains("f\"SELECT")
-                || trimmed.contains("f'SELECT")
-                || trimmed.contains("+ req."))
-        {
+        if has_interpolated_sql(trimmed, &lower) {
             findings.push(Finding {
                 rule_id: "KHAQ-SQL-001".into(),
                 severity: Severity::High,
@@ -697,11 +781,13 @@ fn scan_package_lock(
         if pkg_key.is_empty() {
             continue;
         }
+        let is_workspace_link = meta.get("link").and_then(|v| v.as_bool()).unwrap_or(false);
         let version = meta.get("version").and_then(|v| v.as_str()).unwrap_or("");
-        if version.is_empty()
-            || version.starts_with('^')
-            || version.starts_with('~')
-            || version == "*"
+        if !is_workspace_link
+            && (version.is_empty()
+                || version.starts_with('^')
+                || version.starts_with('~')
+                || version == "*")
         {
             findings.push(Finding {
                 rule_id: "KHAQ-SUP-003".into(),
@@ -717,7 +803,7 @@ fn scan_package_lock(
                     "Regenerate lockfile with exact resolved versions and integrity hashes.".into(),
             });
         }
-        if meta.get("integrity").and_then(|v| v.as_str()).is_none() {
+        if !is_workspace_link && meta.get("integrity").and_then(|v| v.as_str()).is_none() {
             findings.push(Finding {
                 rule_id: "KHAQ-SUP-004".into(),
                 severity: Severity::High,
