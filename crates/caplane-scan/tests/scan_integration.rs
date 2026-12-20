@@ -516,7 +516,7 @@ fn unicode_fe0f_downgraded_in_docs_only_unless_strict_while_bidi_stays_critical(
         .iter()
         .find(|f| f.file == "code.py" && f.evidence == "codepoint=U+FE0F")
         .unwrap();
-    assert_eq!(py_fe0f.severity, Severity::Critical);
+    assert_eq!(py_fe0f.severity, Severity::Low);
 
     let strict = run_scan(&ScanOptions {
         target: dir.path().to_path_buf(),
@@ -530,6 +530,12 @@ fn unicode_fe0f_downgraded_in_docs_only_unless_strict_while_bidi_stays_critical(
         .find(|f| f.file == "guide.md" && f.evidence == "codepoint=U+FE0F")
         .unwrap();
     assert_eq!(md_fe0f_strict.severity, Severity::Critical);
+    let py_fe0f_strict = strict
+        .findings
+        .iter()
+        .find(|f| f.file == "code.py" && f.evidence == "codepoint=U+FE0F")
+        .unwrap();
+    assert_eq!(py_fe0f_strict.severity, Severity::Critical);
 }
 
 #[test]
@@ -671,4 +677,93 @@ fn exclude_tests_docs_flag_and_utf8_output_flag_work() {
     assert!(!sk_bytes.starts_with(&[0xFF, 0xFE]));
     let sk_val: Value = serde_json::from_slice(&sk_bytes).unwrap();
     assert_eq!(sk_val["verdict"], "pass");
+}
+
+#[test]
+fn leading_bom_downgraded_only_at_file_start_and_never_masks_bidi() {
+    use caplane_scan::model::Severity;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("bom.cs"), "\u{FEFF}class Program {}\n").unwrap();
+    fs::write(dir.path().join("mid.cs"), "var x = \"\u{FEFF}\";\n").unwrap();
+    fs::write(dir.path().join("bom_bidi.cs"), "\u{FEFF}x = '\u{202E}a'\n").unwrap();
+    fs::write(
+        dir.path().join("fe0f_bidi.ts"),
+        "const s = '\u{26A0}\u{FE0F} \u{202E}';\n",
+    )
+    .unwrap();
+
+    let normal = run_scan(&ScanOptions {
+        target: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let leading = normal
+        .findings
+        .iter()
+        .find(|f| f.file == "bom.cs" && f.evidence == "codepoint=U+FEFF")
+        .unwrap();
+    assert_eq!(leading.severity, Severity::Low);
+    assert_eq!(leading.line, 1);
+
+    let mid = normal
+        .findings
+        .iter()
+        .find(|f| f.file == "mid.cs" && f.evidence == "codepoint=U+FEFF")
+        .unwrap();
+    assert_eq!(mid.severity, Severity::Critical);
+
+    let bom_plus_bidi = normal
+        .findings
+        .iter()
+        .find(|f| f.file == "bom_bidi.cs" && f.evidence == "codepoint=U+202E")
+        .unwrap();
+    assert_eq!(bom_plus_bidi.severity, Severity::Critical);
+
+    let fe0f_plus_bidi = normal
+        .findings
+        .iter()
+        .find(|f| f.file == "fe0f_bidi.ts" && f.evidence == "codepoint=U+202E")
+        .unwrap();
+    assert_eq!(fe0f_plus_bidi.severity, Severity::Critical);
+
+    let strict = run_scan(&ScanOptions {
+        target: dir.path().to_path_buf(),
+        strict_unicode: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let leading_strict = strict
+        .findings
+        .iter()
+        .find(|f| f.file == "bom.cs" && f.evidence == "codepoint=U+FEFF")
+        .unwrap();
+    assert_eq!(leading_strict.severity, Severity::Critical);
+}
+
+#[test]
+fn exclude_tests_docs_skips_singular_test_dir_and_test_spec_files() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("test")).unwrap();
+    fs::create_dir_all(dir.path().join("src/sub")).unwrap();
+    for p in [
+        "test/helper.ts",
+        "src/sub/foo.test.mjs",
+        "src/sub/bar.spec.ts",
+        "src/sub/contest.rs",
+        "src/sub/app.ts",
+    ] {
+        fs::write(dir.path().join(p), "host = '0.0.0.0'\n").unwrap();
+    }
+
+    let report = run_scan(&ScanOptions {
+        target: dir.path().to_path_buf(),
+        exclude_tests_docs: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut files: Vec<&str> = report.findings.iter().map(|f| f.file.as_str()).collect();
+    files.sort();
+    assert_eq!(files, vec!["src/sub/app.ts", "src/sub/contest.rs"]);
 }

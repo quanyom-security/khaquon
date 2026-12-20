@@ -172,23 +172,15 @@ fn is_requirements_file(rel: &str) -> bool {
     name.starts_with("requirements") && name.ends_with(".txt")
 }
 
-fn is_doc_file(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
-    lower.ends_with(".md")
-        || lower.ends_with(".mdx")
-        || lower.ends_with(".txt")
-        || lower.ends_with(".rst")
-}
-
 fn is_excluded_test_or_doc(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    if name == "readme.md" {
+    if name == "readme.md" || name.contains(".test.") || name.contains(".spec.") {
         return true;
     }
     lower
         .split('/')
-        .any(|seg| matches!(seg, "docs" | "tests" | "__tests__" | "i18n"))
+        .any(|seg| matches!(seg, "docs" | "test" | "tests" | "__tests__" | "i18n"))
 }
 
 fn is_rfc8252_loopback_http(after_scheme: &str) -> bool {
@@ -237,32 +229,74 @@ fn has_insecure_redirect_uri(trimmed: &str, lower: &str) -> bool {
     false
 }
 
+fn push_unicode_finding(
+    findings: &mut Vec<Finding>,
+    rel: &str,
+    line_num: usize,
+    cp: u32,
+    severity: Severity,
+    title: &str,
+) {
+    findings.push(Finding {
+        rule_id: "KHAQ-UNI-001".into(),
+        severity,
+        title: title.into(),
+        message: format!("Disallowed invisible/Bidi code point U+{cp:04X} detected."),
+        file: rel.to_string(),
+        line: line_num,
+        owasp_mcp: vec!["MCP03:2025".into(), "MCP06:2025".into()],
+        owasp_asi: vec!["ASI01".into(), "ASI04".into()],
+        evidence: format!("codepoint=U+{cp:04X}"),
+        remediation: "Remove zero-width, Bidi, tag, filler, and variation-selector code points."
+            .into(),
+    });
+}
+
 fn scan_unicode_lines(rel: &str, content: &str, strict_unicode: bool, findings: &mut Vec<Finding>) {
-    let doc = is_doc_file(rel);
     for (idx, line) in content.lines().enumerate() {
-        if let Some(cp) = scan_hidden_unicode(line) {
-            let (severity, title) = if cp == 0xFE0F && !strict_unicode && doc {
-                (
+        let mut rest = line;
+        if idx == 0 {
+            if let Some(after_bom) = line.strip_prefix('\u{FEFF}') {
+                let (severity, title) = if strict_unicode {
+                    (Severity::Critical, "Hidden or Bidi Unicode character")
+                } else {
+                    (Severity::Low, "Leading UTF-8 BOM (U+FEFF) at file start")
+                };
+                push_unicode_finding(findings, rel, 1, 0xFEFF, severity, title);
+                rest = after_bom;
+            }
+        }
+        if let Some(cp) = scan_hidden_unicode(rest) {
+            if cp == 0xFE0F && !strict_unicode {
+                push_unicode_finding(
+                    findings,
+                    rel,
+                    idx + 1,
+                    0xFE0F,
                     Severity::Low,
-                    "Emoji variation selector (U+FE0F) in documentation",
-                )
+                    "Emoji variation selector (U+FE0F)",
+                );
+                let without_fe0f = rest.replace('\u{FE0F}', "");
+                if let Some(other_cp) = scan_hidden_unicode(&without_fe0f) {
+                    push_unicode_finding(
+                        findings,
+                        rel,
+                        idx + 1,
+                        other_cp,
+                        Severity::Critical,
+                        "Hidden or Bidi Unicode character",
+                    );
+                }
             } else {
-                (Severity::Critical, "Hidden or Bidi Unicode character")
-            };
-            findings.push(Finding {
-                rule_id: "KHAQ-UNI-001".into(),
-                severity,
-                title: title.into(),
-                message: format!("Disallowed invisible/Bidi code point U+{cp:04X} detected."),
-                file: rel.to_string(),
-                line: idx + 1,
-                owasp_mcp: vec!["MCP03:2025".into(), "MCP06:2025".into()],
-                owasp_asi: vec!["ASI01".into(), "ASI04".into()],
-                evidence: format!("codepoint=U+{cp:04X}"),
-                remediation:
-                    "Remove zero-width, Bidi, tag, filler, and variation-selector code points."
-                        .into(),
-            });
+                push_unicode_finding(
+                    findings,
+                    rel,
+                    idx + 1,
+                    cp,
+                    Severity::Critical,
+                    "Hidden or Bidi Unicode character",
+                );
+            }
         }
     }
 }
