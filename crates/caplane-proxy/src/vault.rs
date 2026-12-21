@@ -81,6 +81,29 @@ fn is_blocked_env_key(key: &str) -> bool {
         || u.contains("AUTH")
 }
 
+/// Non-secret parent environment keys required by the host OS to locate and start
+/// ordinary child processes (DLL/search paths, `cmd.exe`, temporary directories).
+/// These are propagated even when the caller's allowlist is empty; secrets and
+/// injection vectors are still rejected by `is_blocked_env_key`.
+fn runtime_env_keys() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &[
+            "SystemRoot",
+            "WINDIR",
+            "ComSpec",
+            "PATHEXT",
+            "PATH",
+            "TEMP",
+            "TMP",
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        &["PATH"]
+    }
+}
+
 /// Externalized secretless credential vault proxy.
 /// Secrets are kept in zeroized memory and NEVER placed in child process environments.
 #[derive(Default)]
@@ -145,7 +168,9 @@ impl SecretlessVault {
     }
 
     /// Build a sanitized child `Command` with `env_clear()` and only explicitly allowlisted
-    /// non-secret, non-injection env keys propagated from the parent environment.
+    /// non-secret, non-injection env keys plus minimal host runtime keys propagated from the
+    /// parent environment. Secret-looking and injection keys are always rejected, even when
+    /// present in `env_allowlist` or inherited from the host.
     pub fn build_sanitized_command(
         program: &str,
         args: &[String],
@@ -154,8 +179,14 @@ impl SecretlessVault {
         let mut cmd = Command::new(program);
         cmd.args(args);
         cmd.env_clear();
-        for key in env_allowlist {
-            if is_blocked_env_key(key) {
+        let mut seen = BTreeSet::new();
+        for key in runtime_env_keys()
+            .iter()
+            .copied()
+            .chain(env_allowlist.iter().copied())
+        {
+            let upper = key.to_ascii_uppercase();
+            if !seen.insert(upper) || is_blocked_env_key(key) {
                 continue;
             }
             if let Ok(val) = std::env::var(key) {

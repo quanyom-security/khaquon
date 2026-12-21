@@ -115,15 +115,25 @@ struct SubprocessStdioUpstream {
     )>,
 }
 
+fn format_spawn_error(prog: &str, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => format!(
+            "spawn upstream '{prog}': executable not found; install it, pass an absolute path, or ensure it is on PATH (on Windows use the full path or a .exe/.cmd wrapper): {err}"
+        ),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "spawn upstream '{prog}': permission denied; check execute permissions and policy: {err}"
+        ),
+        _ => format!("spawn upstream '{prog}': {err}"),
+    }
+}
+
 impl SubprocessStdioUpstream {
     fn spawn(prog: &str, args: &[String]) -> std::result::Result<Self, String> {
         let mut cmd = SecretlessVault::build_sanitized_command(prog, args, &[]);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("spawn upstream '{prog}': {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| format_spawn_error(prog, &e))?;
         let stdin = child.stdin.take().ok_or("failed to open upstream stdin")?;
         let stdout = child
             .stdout

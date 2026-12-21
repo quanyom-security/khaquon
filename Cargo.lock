@@ -142,7 +142,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "caplane-bench"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "caplane-core",
  "caplane-proxy",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
  "thiserror 1.0.69",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-policy-gen"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "caplane-core",
  "caplane-receipts",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-proxy"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "caplane-core",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-receipts"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "caplane-core",
  "ed25519-dalek",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-sandbox"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "caplane-core",
  "serde",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-scan"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "caplane-core",
  "caplane-receipts",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "caplane-core",
  "caplane-proxy",

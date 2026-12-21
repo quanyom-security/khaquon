@@ -3,7 +3,7 @@ use crate::compliance::{
 };
 use crate::security::{AuthStore, Role};
 use crate::state::ControlPlaneState;
-use crate::ui::{APP_CSS, APP_JS, INDEX_HTML};
+use crate::ui::{APP_CSS, APP_JS, INDEX_HTML, MANIFEST_JSON};
 use caplane_scan::cbom::generate_cbom;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -383,16 +383,26 @@ pub fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ControlPlaneSt
                 );
                 return;
             }
-            ("GET", "/static/app.css") => {
+            ("GET", "/static/app.css") | ("GET", "/app.css") => {
                 write_response(&mut stream, 200, "text/css; charset=utf-8", APP_CSS, &[]);
                 return;
             }
-            ("GET", "/static/app.js") => {
+            ("GET", "/static/app.js") | ("GET", "/app.js") => {
                 write_response(
                     &mut stream,
                     200,
                     "application/javascript; charset=utf-8",
                     APP_JS,
+                    &[],
+                );
+                return;
+            }
+            ("GET", "/manifest.webmanifest") => {
+                write_response(
+                    &mut stream,
+                    200,
+                    "application/manifest+json; charset=utf-8",
+                    MANIFEST_JSON,
                     &[],
                 );
                 return;

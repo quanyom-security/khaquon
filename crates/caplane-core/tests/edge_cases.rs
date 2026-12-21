@@ -1,4 +1,4 @@
-﻿use caplane_core::canonicalize_json_str;
+use caplane_core::canonicalize_json_str;
 
 #[test]
 fn rejects_del_control_char() {

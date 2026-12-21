@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -558,6 +559,88 @@ fn real_child_subprocess_strips_secret_env_vars_and_keeps_allowlisted() {
 }
 
 #[test]
+fn sanitized_command_preserves_minimal_runtime_env_and_strips_unlisted_or_secret_env() {
+    let secret_var = "KHAQUON_RUNTIME_SECRET_PROBE";
+    let unlisted_var = "KHAQUON_RUNTIME_UNLISTED_PROBE";
+    std::env::set_var(secret_var, "secret-probe-value-123");
+    std::env::set_var(unlisted_var, "unlisted-probe-value-456");
+
+    // Empty allowlist still propagates non-secret host runtime keys (PATH everywhere;
+    // SystemRoot/ComSpec/WINDIR/PATHEXT/TEMP/TMP on Windows).
+    let cmd = SecretlessVault::build_sanitized_command("echo", &[], &[]);
+    let envs: Vec<(String, Option<String>)> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().to_string(),
+                v.map(|s| s.to_string_lossy().to_string()),
+            )
+        })
+        .collect();
+    let names: Vec<String> = envs.iter().map(|(k, _)| k.to_ascii_uppercase()).collect();
+    assert!(names.iter().any(|k| k == "PATH"), "PATH missing: {envs:?}");
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+        assert!(
+            names.iter().any(|k| k == key),
+            "Windows runtime key {key} missing: {envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(key)
+                    && v.as_deref().is_some_and(|s| !s.is_empty())),
+            "Windows runtime key {key} has empty value: {envs:?}"
+        );
+    }
+    assert!(!names
+        .iter()
+        .any(|k| k.as_str() == secret_var.to_ascii_uppercase()));
+    assert!(!names
+        .iter()
+        .any(|k| k.as_str() == unlisted_var.to_ascii_uppercase()));
+
+    // An explicit allowlist cannot re-enable secret-looking keys.
+    let cmd2 = SecretlessVault::build_sanitized_command(
+        "echo",
+        &[],
+        &[secret_var, "AWS_ACCESS_KEY_ID", "AUTH_HEADER", "PATH"],
+    );
+    let names2: Vec<String> = cmd2
+        .get_envs()
+        .map(|(k, _)| k.to_string_lossy().to_ascii_uppercase())
+        .collect();
+    assert!(!names2
+        .iter()
+        .any(|k| k.as_str() == secret_var.to_ascii_uppercase()));
+    assert!(!names2.iter().any(|k| k == "AWS_ACCESS_KEY_ID"));
+    assert!(!names2.iter().any(|k| k == "AUTH_HEADER"));
+    assert_eq!(
+        names2.iter().filter(|k| k.as_str() == "PATH").count(),
+        1,
+        "runtime + allowlist PATH must be deduplicated"
+    );
+
+    std::env::remove_var(secret_var);
+    std::env::remove_var(unlisted_var);
+}
+
+#[test]
+fn stdio_missing_upstream_binary_reports_actionable_not_found_error() {
+    let missing = "khaquon-nonexistent-upstream-binary-xyz-501";
+    let out = Command::new(env!("CARGO_BIN_EXE_caplane-proxy"))
+        .args(["--stdio", "--", missing])
+        .output()
+        .expect("run caplane-proxy");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("executable not found"), "stderr: {stderr}");
+    assert!(stderr.contains("PATH"), "stderr lacks hint: {stderr}");
+    assert!(stderr.contains("absolute path"), "stderr: {stderr}");
+    #[cfg(windows)]
+    assert!(stderr.contains("full path"), "stderr: {stderr}");
+}
+
+#[test]
 fn expired_approval_token_and_cross_session_reuse_fail_closed() {
     let (mut eng, approver, _) = build_engine(ProxyMode::Enforce);
     let up = MockUpstream;
@@ -698,7 +781,9 @@ fn http_invalid_utf8_header_does_not_skip_origin_guard() {
     .into_bytes();
     raw.extend_from_slice(&[0xff, 0xfe]);
     raw.extend_from_slice(b"\r\nOrigin: http://attacker.evil\r\n\r\n");
-    s.write_all(&raw).unwrap();
+    // The server may reject the invalid UTF-8 header and close before the client
+    // finishes writing; a Windows WSAECONNRESET on write is expected, not a failure.
+    let _ = s.write_all(&raw);
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");

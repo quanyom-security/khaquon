@@ -411,6 +411,74 @@ fn xss_payload_served_under_strict_csp_and_static_js_has_no_inner_html() {
 }
 
 #[test]
+fn static_aliases_and_manifest_are_served_under_strict_csp_without_unsafe_sinks() {
+    let (st, _, _, _, _) = seed_state();
+    let (addr, _, handle) = spawn_one_shot(st, 7);
+    let p = addr.port();
+    for (path, ctype, must_contain) in [
+        ("/static/app.css", "Content-Type: text/css", "--bg:"),
+        ("/app.css", "Content-Type: text/css", "--bg:"),
+        (
+            "/static/app.js",
+            "Content-Type: application/javascript",
+            "textContent",
+        ),
+        (
+            "/app.js",
+            "Content-Type: application/javascript",
+            "textContent",
+        ),
+        (
+            "/manifest.webmanifest",
+            "Content-Type: application/manifest+json",
+            "\"start_url\": \"/\"",
+        ),
+    ] {
+        let r = send(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"),
+        );
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{path}: {r}");
+        assert!(r.contains(ctype), "{path} wrong content-type: {r}");
+        assert!(
+            r.contains(
+                "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'"
+            ),
+            "{path} missing strict CSP: {r}"
+        );
+        assert!(
+            r.contains(must_contain),
+            "{path} body missing {must_contain}"
+        );
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "eval(",
+            "new Function",
+            "Math.random",
+        ] {
+            assert!(
+                !r.contains(forbidden),
+                "{path} contains forbidden {forbidden}"
+            );
+        }
+    }
+    let css = send(
+        addr,
+        &format!("GET /app.css HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"),
+    );
+    assert!(!css.contains("Math.random"));
+    let js = send(
+        addr,
+        &format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"),
+    );
+    assert!(!js.contains("localStorage") && !js.contains("sessionStorage"));
+    assert!(!js.contains("document.write"));
+    handle.join().unwrap();
+}
+
+#[test]
 fn revoked_api_key_fails_immediately_and_list_keys_never_leaks_raw_or_hash() {
     let mut st = ControlPlaneState::default();
     let (meta, raw_key) = st.auth.mint_api_key("ephemeral", Role::Admin, 1000);

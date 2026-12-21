@@ -1,4 +1,4 @@
-﻿use caplane_core::canonicalize_json_str;
+use caplane_core::canonicalize_json_str;
 use proptest::prelude::*;
 
 proptest! {

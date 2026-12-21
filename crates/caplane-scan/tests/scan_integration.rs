@@ -680,6 +680,60 @@ fn exclude_tests_docs_flag_and_utf8_output_flag_work() {
 }
 
 #[test]
+fn cli_sarif_output_has_rule_catalog_levels_and_clean_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("mcp.json"),
+        r#"{"mcpServers":{"remote":{"url":"https://mcp.example.com/v1","transport":"http"}}}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("poison.md"), "ok \u{202E}evil\n").unwrap();
+    let out_file = dir.path().join("out.sarif");
+    let st = Command::new(bin())
+        .args([
+            "scan",
+            dir.path().to_str().unwrap(),
+            "--format",
+            "sarif",
+            "--output",
+            out_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let bytes = fs::read(&out_file).unwrap();
+    assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "no UTF-8 BOM");
+    assert!(!bytes.starts_with(&[0xFF, 0xFE]), "no UTF-16LE BOM");
+    let sarif: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    let rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap();
+    assert!(!rules.is_empty());
+    for rule in rules {
+        assert!(rule["id"].as_str().is_some_and(|s| s.starts_with("KHAQ-")));
+        assert!(matches!(
+            rule["defaultConfiguration"]["level"].as_str(),
+            Some("note" | "warning" | "error")
+        ));
+        assert!(rule["shortDescription"]["text"].is_string());
+        assert!(rule["help"]["text"].is_string());
+    }
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(results.iter().any(|r| r["ruleId"] == "KHAQ-UNI-001"
+        && r["level"] == "error"
+        && r["locations"][0]["physicalLocation"]["region"]["startLine"] == 1));
+    assert!(results.iter().any(|r| r["level"] == "warning"));
+    assert!(results.iter().all(|r| r["ruleId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("KHAQ-"))));
+}
+
+#[test]
 fn leading_bom_downgraded_only_at_file_start_and_never_masks_bidi() {
     use caplane_scan::model::Severity;
 
