@@ -132,6 +132,7 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" release/* --clobber
+            gh release edit "$tag" --draft=false
           else
             gh release create "$tag" release/* --verify-tag --title "Khaquon $tag" --generate-notes
           fi
