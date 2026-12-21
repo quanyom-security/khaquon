@@ -115,7 +115,7 @@ jobs:
           mkdir -p release
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release/ \;
           unzip -j artifacts/khaquon-windows-x86_64/khaquon-windows-x86_64.zip '*.exe' -d release/
-          find artifacts -type f -name '*.sha256' -exec cat {} \; | sort -k2 > release/SHA256SUMS
+          find artifacts -type f -name '*.sha256' -exec cat {} \; | tr -d '\r' | sort -k2 > release/SHA256SUMS
           (
             cd release
             sha256sum khaquon.exe caplane-proxy.exe caplane-scan.exe caplane-verify.exe caplane-bench.exe | sort -k2 >> SHA256SUMS
