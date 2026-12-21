@@ -96,7 +96,12 @@ fn load_policy(path: &PathBuf) -> std::result::Result<(Policy, BTreeMap<String, 
         taint_unknown_sources: pf.taint_unknown_sources,
         roots: pf.roots,
     };
-    let _ = pf.egress_allowlist;
+    if !pf.egress_allowlist.is_empty() {
+        return Err(
+            "policy field 'egress_allowlist' is not yet enforced by standalone caplane-proxy; refusing to start fail-closed (remove it or enforce egress in your network/proxy policy)"
+                .into(),
+        );
+    }
     Ok((policy, pf.tool_pins))
 }
 
@@ -496,5 +501,47 @@ fn main() {
             handle_http_connection(stream, &e, &u);
             a.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_policy;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_temp_policy(name: &str, body: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("caplane_proxy_{name}_{nanos}.json"));
+        let _ = std::fs::write(&path, body);
+        path
+    }
+
+    #[test]
+    fn load_policy_rejects_non_empty_egress_allowlist() {
+        let path = write_temp_policy(
+            "egress_nonempty",
+            r#"{"version":1,"allowed_tools":["read_file"],"egress_allowlist":["https://api.example.com"]}"#,
+        );
+        let res = load_policy(&path);
+        let _ = std::fs::remove_file(&path);
+        let err = res.expect_err("non-empty egress_allowlist must fail closed");
+        assert!(err.contains("egress_allowlist"));
+        assert!(err.contains("fail-closed"));
+    }
+
+    #[test]
+    fn load_policy_accepts_empty_egress_allowlist() {
+        let path = write_temp_policy(
+            "egress_empty",
+            r#"{"version":1,"allowed_tools":["read_file"],"egress_allowlist":[]}"#,
+        );
+        let res = load_policy(&path);
+        let _ = std::fs::remove_file(&path);
+        let (policy, _) = res.expect("empty egress_allowlist should be allowed");
+        assert_eq!(policy.allowed_tools, vec!["read_file"]);
     }
 }

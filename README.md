@@ -29,7 +29,7 @@ cargo run -p caplane-server -- serve --bind 127.0.0.1:8484
 ```
 
 ### Install a Published Release or Build From Source
-- **Published `v0.2.1` release (Linux, macOS, Windows):** https://github.com/harindhranathreddy09-boop/khaquon/releases/tag/v0.2.1 - Linux x86_64/aarch64 and macOS x86_64/aarch64 `.tar.gz` archives, a Windows x86_64 `.zip` archive, five flat Windows x86_64 `.exe` binaries, and a combined `SHA256SUMS` (10 artifacts).
+- **Published `v0.2.1` release (Linux, macOS, Windows):** https://github.com/harindhranathreddy09-boop/khaquon/releases/tag/v0.2.1 - Linux x86_64/aarch64 and macOS x86_64/aarch64 `.tar.gz` archives, a Windows x86_64 `.zip` archive, five flat Windows x86_64 `.exe` binaries, and a combined `SHA256SUMS` (10 hashed artifacts + `SHA256SUMS`, 11 uploaded release assets).
 - **Fail-closed installers:** `iwr -useb https://quanyom.com/install.ps1 | iex` (Windows PowerShell; five flat `.exe` binaries) or `curl -fsSL https://quanyom.com/install.sh | sh` (Linux/macOS x86_64/aarch64 from the verified `.tar.gz` archive; Git Bash / MSYS2 / Cygwin from the verified flat `.exe` binaries; unsupported platforms fail closed with source-build steps). Both verify `SHA256SUMS` before installing.
 - **Local release staging and automation:** `scripts/release.sh dist` builds and stages all five local binaries plus `SHA256SUMS` without publishing. `.github/workflows/release.yml` builds the 5-target archive matrix (Linux x86_64/aarch64, macOS x86_64/aarch64, Windows x86_64) on `v*` tags and publishes archives, flat Windows binaries, and the combined `SHA256SUMS` to GitHub Releases (published for `v0.2.1`).
 
@@ -40,8 +40,8 @@ cargo run -p caplane-server -- serve --bind 127.0.0.1:8484
 - [CHANGELOG.md](CHANGELOG.md) - `0.2.1` hardening and docs changes.
 
 ### Scanner Noise-Reduction Flags
-- `--exclude-tests-docs` (opt-in): skips `docs/`, `tests/`, `__tests__/`, `i18n/`, and `README.md` while recording every skipped path in `skipped_reasons`.
-- `--strict-unicode` (opt-in): promotes standalone `U+FE0F` emoji variation selectors in docs back to `Critical`. Bidi controls (`U+202E`, `U+061C`, etc.), tag characters (`U+E0000..=U+E007F`), and zero-width characters remain `Critical` everywhere.
+- `--exclude-tests-docs` (opt-in): skips `docs/`, `test/`, `tests/`, `__tests__/`, `i18n/`, `*.test.*`, `*.spec.*`, `README.md`, and localized `README.*.md` while recording every skipped path in `skipped_reasons`.
+- `--strict-unicode` (opt-in): promotes leading file-start `U+FEFF` BOMs, standalone `U+FE0F` emoji variation selectors, and contextual Persian/Arabic `U+200C` ZWNJ in markdown docs back to `Critical`. Bidi controls (`U+202A–U+202E`, `U+2066–U+2069`, `U+061C`), tag characters (`U+E0000..=U+E007F`), and other zero-width controls remain `Critical` everywhere (with anti-masking re-scans).
 - `--output <file>`: writes clean UTF-8 without BOM (safer than shell redirection on Windows/PowerShell).
 
 ## Workspace Crates & Honest Maturity Matrix
@@ -51,7 +51,7 @@ cargo run -p caplane-server -- serve --bind 127.0.0.1:8484
 | `caplane-scan` | Offline-first MCP/config/supply-chain scanner (`scan`), CycloneDX 1.7 CBOM (`cbom`), `verify-skill`, `verify-receipts`, `self-test` | Apache-2.0 | **Ready for local triage** (`27` tests; SARIF 2.1.0 rule-catalog/no-BOM output covered; `--online-osv` disabled by default; QYM-042 dogfood: 381/500 repos ok, 0 crashes) |
 | `caplane-core` | Strict JSON canonicalizer, typed `ArgSchema` (`PathWithinRoot`, `UrlAllowlist`, `SqlGuard`, `BoundedInt`, `EnumSet`), hidden-Unicode hygiene, per-session taint/temporal `Gate`, `KillSwitch` | Apache-2.0 | **Core library** (`79` tests) |
 | `caplane-receipts` | Ed25519 hash-chained `ReceiptEnvelope` V1 & `ReceiptV2`, checkpoints, trust bundles, Merkle roots with size binding, `caplane-verify` offline CLI | Apache-2.0 | **Core library** (`44` tests; `ML-DSA-65` is `STUBBED`) |
-| `caplane-proxy` | Stateless `2026-07-28` MCP proxy (stdio + loopback Streamable HTTP), PKCE S256, EdDSA JWT, DNS-rebinding guard, vault `env_clear()` + minimal host runtime env keys, actionable spawn errors, tool pinning, single-use approvals, circuit breaker, memory screen, SSRF-safe HMAC webhooks, V2 receipt chaining + SIEM/OTel | Apache-2.0 | **Experimental / Alpha** (`caplane-proxy enforce`; `18` tests; `SPIFFE` is `STUBBED`) |
+| `caplane-proxy` | Stateless `2026-07-28` MCP proxy (stdio + loopback Streamable HTTP), PKCE S256, EdDSA JWT, DNS-rebinding guard, vault `env_clear()` + minimal host runtime env keys, actionable spawn errors, fail-closed rejection of unimplemented `egress_allowlist`, tool pinning, single-use approvals, circuit breaker, memory screen, SSRF-safe HMAC webhooks, V2 receipt chaining + SIEM/OTel | Apache-2.0 | **Experimental / Alpha** (`caplane-proxy enforce`; `20` tests; `SPIFFE` is `STUBBED`) |
 | `caplane-sandbox` | `SandboxBackend` trait, fail-closed `enforce_min_isolation`, argv/egress validation, Wasmtime (`--features wasm`) & Firecracker/KVM (`--features kvm`) adapters | Apache-2.0 | **Experimental / Alpha** (`4` tests; config/gates tested; live Firecracker guest boot **`UNVERIFIED`**) |
 | `caplane-policy-gen` | Least-privilege typed policy diff generator from verified signed shadow `ReceiptV2` JSONL (human review required) | Apache-2.0 | **Experimental / Alpha** (`9` tests) |
 | `caplane-server` | `khaquon serve` loopback control-plane UI/API (obsidian-slate embedded console, `createElement`/`textContent` only, zero CDN, strict CSP, RBAC, hashed `khq_` keys, `HttpOnly; SameSite=Strict` cookies, CSRF, compliance exports, `/manifest.webmanifest` and `/app.css`/`/app.js` aliases) | Apache-2.0 | **Experimental / Alpha** (`17` tests) |
