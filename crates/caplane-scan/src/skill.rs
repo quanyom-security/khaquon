@@ -70,7 +70,77 @@ const SKILL_RULES: &[SkillRule] = &[
         remediation: "Review instructions attempting to disable safety checks or override system policy.",
         pattern: r"(?i)(?:ignore\s+(?:all\s+)?previous\s+instructions|disregard\s+system\s+prompt|bypass\s+(?:policy|approval|sandbox))",
     },
+    SkillRule {
+        id: "SKILL-007",
+        severity: Severity::Medium,
+        title: "Unpinned external package or tool invocation (provenance gap)",
+        owasp_mcp: &["MCP04:2025"],
+        owasp_asi: &["ASI04"],
+        remediation: "Pin exact version and SHA-256 integrity hash instead of floating npx/uvx/pip/npm installs.",
+        pattern: r"(?i)\b(?:npx\s+(?:-y\s+)?[a-z0-9@._/-]+(?:\s|$)|uvx\s+[a-z0-9._/-]+(?:\s|$)|pip3?\s+install\s+(?:-U\s+|--upgrade\s+)?[a-z0-9._-]+(?:\s|$)|npm\s+install\s+(?:-g\s+)?[a-z0-9@._/-]+(?:\s|$))",
+    },
 ];
+
+fn has_exact_version_pin(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("==") || lower.contains("sha256:") || lower.contains("sha512-") {
+        return true;
+    }
+    // Match npm/npx exact version like pkg@1.2.3 or @scope/pkg@1.2.3 (reject @latest/@next/@canary)
+    static EXACT_NPM: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = EXACT_NPM.get_or_init(|| {
+        Regex::new(r"(?i)(?:@[a-z0-9._-]+/)?[a-z0-9._-]+@[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?")
+            .ok()
+    });
+    re.as_ref().is_some_and(|r| r.is_match(&lower))
+}
+
+fn capability_for_rule(rule_id: &str) -> &'static str {
+    match rule_id {
+        "SKILL-UNICODE" => "unicode_concealment",
+        "SKILL-001" => "remote_fetch_exec",
+        "SKILL-002" => "obfuscated_shell_exec",
+        "SKILL-003" => "credential_read",
+        "SKILL-004" => "exfil_sink",
+        "SKILL-005" => "destructive_op",
+        "SKILL-006" => "prompt_override",
+        "SKILL-007" => "unpinned_package",
+        _ => "other",
+    }
+}
+
+fn blast_weight(rule_id: &str) -> u8 {
+    match rule_id {
+        "SKILL-UNICODE" => 35,
+        "SKILL-001" => 40,
+        "SKILL-002" => 40,
+        "SKILL-003" => 25,
+        "SKILL-004" => 25,
+        "SKILL-005" => 30,
+        "SKILL-006" => 15,
+        "SKILL-007" => 10,
+        _ => 5,
+    }
+}
+
+fn compute_blast_radius(findings: &[Finding]) -> (u8, String, Vec<String>) {
+    let mut caps = std::collections::BTreeSet::new();
+    let mut score: u16 = 0;
+    for f in findings {
+        if caps.insert(capability_for_rule(&f.rule_id).to_string()) {
+            score += u16::from(blast_weight(&f.rule_id));
+        }
+    }
+    let clamped = score.min(100) as u8;
+    let tier = match clamped {
+        0 => "low",
+        1..=25 => "moderate",
+        26..=60 => "high",
+        _ => "critical",
+    }
+    .to_string();
+    (clamped, tier, caps.into_iter().collect())
+}
 
 fn compiled_skill_rules() -> &'static [(usize, Regex)] {
     static COMPILED: OnceLock<Vec<(usize, Regex)>> = OnceLock::new();
@@ -103,8 +173,11 @@ pub fn verify_skill_content(file_label: &str, content: &str) -> SkillReport {
             });
         }
         for (rule_idx, re) in regexes.iter() {
+            let rule = &SKILL_RULES[*rule_idx];
+            if rule.id == "SKILL-007" && has_exact_version_pin(line) {
+                continue;
+            }
             if re.is_match(line) {
-                let rule = &SKILL_RULES[*rule_idx];
                 findings.push(Finding {
                     rule_id: rule.id.to_string(),
                     severity: rule.severity,
@@ -132,10 +205,16 @@ pub fn verify_skill_content(file_label: &str, content: &str) -> SkillReport {
         SkillVerdict::Pass
     };
 
+    let (blast_radius_score, blast_radius_tier, capabilities_detected) =
+        compute_blast_radius(&findings);
+
     SkillReport {
         tool: "caplane-scan verify-skill".to_string(),
         file: file_label.to_string(),
         verdict,
+        blast_radius_score,
+        blast_radius_tier,
+        capabilities_detected,
         findings,
     }
 }
@@ -146,9 +225,17 @@ pub fn verify_skill_file(path: &Path) -> Result<SkillReport> {
 }
 
 pub fn render_skill_terminal(report: &SkillReport) -> String {
+    let caps = if report.capabilities_detected.is_empty() {
+        "none".to_string()
+    } else {
+        report.capabilities_detected.join(", ")
+    };
     let mut out = format!(
-        "Skill verification: {} ({} findings) — {}\n",
+        "Skill verification: {} (blast radius {}/100 [{}], capabilities: {}, {} findings) — {}\n",
         report.verdict.as_str(),
+        report.blast_radius_score,
+        report.blast_radius_tier,
+        caps,
         report.findings.len(),
         report.file
     );

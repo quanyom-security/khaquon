@@ -132,6 +132,12 @@ pub struct SkillReport {
     pub tool: String,
     pub file: String,
     pub verdict: SkillVerdict,
+    #[serde(default)]
+    pub blast_radius_score: u8,
+    #[serde(default)]
+    pub blast_radius_tier: String,
+    #[serde(default)]
+    pub capabilities_detected: Vec<String>,
     pub findings: Vec<Finding>,
 }
 

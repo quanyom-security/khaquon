@@ -10,9 +10,9 @@
 
 | Mode | p50 (µs) | p95 (µs) | p99 (µs) | Throughput (req/s) | Total (ms) |
 |---|---:|---:|---:|---:|---:|
-| In-process pipeline | 51 | 126 | 224 | 14,097 | 355 |
-| Loopback HTTP/1.1 round-trip (fresh TCP connect per request) | 261 | 403 | 581 | 3,108 | 1,609 |
+| In-process pipeline (`v0.2.1`) | 55 | 102 | 161 | 14,945 | 335 |
+| Loopback HTTP/1.1 round-trip (`v0.2.1`, fresh TCP connect per request) | 274 | 399 | 530 | 3,060 | 1,634 |
 
 ## Caveats (Honest Measurement Scope)
 - Single-node, single-client sequential loopback benchmark against an in-memory mock upstream; does **not** include real DB/network latency, TLS handshakes, disk `fsync` per receipt, or high-concurrency contention.
-- Policy check + Ed25519 `ReceiptV2` signing target (`< 2 ms` p95) is met locally (`0.126 ms` in-process, `0.403 ms` loopback HTTP/1.1 round-trip).
+- Policy check + Ed25519 `ReceiptV2` signing target (`< 2 ms` p95) is met locally (`0.102 ms` in-process, `0.399 ms` loopback HTTP/1.1 round-trip).
