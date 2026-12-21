@@ -131,6 +131,23 @@ impl AuthStore {
         true
     }
 
+    /// Sliding-window rate limit for mutating endpoints (max 60 per 60s per client key).
+    pub fn check_mutate_rate_limit(&mut self, client_key: &str, now_unix_ms: u64) -> bool {
+        const MAX_ATTEMPTS: usize = 60;
+        const WINDOW_MS: u64 = 60_000;
+        let cutoff = now_unix_ms.saturating_sub(WINDOW_MS);
+        let key = format!("mut:{client_key}");
+        let q = self.auth_attempts.entry(key).or_default();
+        while q.front().is_some_and(|&t| t < cutoff) {
+            q.pop_front();
+        }
+        if q.len() >= MAX_ATTEMPTS {
+            return false;
+        }
+        q.push_back(now_unix_ms);
+        true
+    }
+
     pub fn verify_api_key(&self, presented: &str) -> Option<Role> {
         if !presented.starts_with("khq_") || presented.len() > 128 {
             return None;
@@ -185,6 +202,11 @@ impl AuthStore {
             },
         );
         (raw_cookie, csrf)
+    }
+
+    pub fn remove_session(&mut self, raw_cookie: &str) -> bool {
+        let h = sha256_hex(raw_cookie.as_bytes());
+        self.sessions.remove(&h).is_some()
     }
 
     pub fn verify_session(&mut self, raw_cookie: &str, now_unix_ms: u64) -> Option<SessionRecord> {

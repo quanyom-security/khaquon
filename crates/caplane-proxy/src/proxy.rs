@@ -12,8 +12,41 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
-pub const MAX_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub const MAX_JSON_DEPTH: usize = 64;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+
+fn check_json_depth(input: &str, max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    for &b in input.as_bytes() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > max_depth {
+                    return false;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -321,6 +354,13 @@ impl ProxyEngine {
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": { "code": -32600, "message": "payload too large" }
+            });
+        }
+        if !check_json_depth(raw_json, MAX_JSON_DEPTH) {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": "json nesting exceeds max depth" }
             });
         }
         let Ok(v) = serde_json::from_str::<Value>(raw_json) else {

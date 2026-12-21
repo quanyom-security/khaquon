@@ -175,7 +175,11 @@ fn is_requirements_file(rel: &str) -> bool {
 fn is_excluded_test_or_doc(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    if name == "readme.md" || name.contains(".test.") || name.contains(".spec.") {
+    if name == "readme.md"
+        || (name.starts_with("readme.") && name.ends_with(".md"))
+        || name.contains(".test.")
+        || name.contains(".spec.")
+    {
         return true;
     }
     lower
@@ -252,7 +256,30 @@ fn push_unicode_finding(
     });
 }
 
+fn is_markdown_doc(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".mdx")
+}
+
+fn has_persian_or_arabic_script(line: &str) -> bool {
+    line.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0600..=0x06FF
+                | 0x0750..=0x077F
+                | 0x08A0..=0x08FF
+                | 0xFB50..=0xFDFF
+                | 0xFE70..=0xFEFF
+        )
+    })
+}
+
+fn is_always_critical_unicode(cp: u32) -> bool {
+    matches!(cp, 0x202A..=0x202E | 0x2066..=0x2069 | 0xE0000..=0xE007F)
+}
+
 fn scan_unicode_lines(rel: &str, content: &str, strict_unicode: bool, findings: &mut Vec<Finding>) {
+    let is_md = is_markdown_doc(rel);
     for (idx, line) in content.lines().enumerate() {
         let mut rest = line;
         if idx == 0 {
@@ -267,7 +294,16 @@ fn scan_unicode_lines(rel: &str, content: &str, strict_unicode: bool, findings: 
             }
         }
         if let Some(cp) = scan_hidden_unicode(rest) {
-            if cp == 0xFE0F && !strict_unicode {
+            if is_always_critical_unicode(cp) {
+                push_unicode_finding(
+                    findings,
+                    rel,
+                    idx + 1,
+                    cp,
+                    Severity::Critical,
+                    "Hidden or Bidi Unicode character",
+                );
+            } else if cp == 0xFE0F && !strict_unicode {
                 push_unicode_finding(
                     findings,
                     rel,
@@ -278,6 +314,27 @@ fn scan_unicode_lines(rel: &str, content: &str, strict_unicode: bool, findings: 
                 );
                 let without_fe0f = rest.replace('\u{FE0F}', "");
                 if let Some(other_cp) = scan_hidden_unicode(&without_fe0f) {
+                    push_unicode_finding(
+                        findings,
+                        rel,
+                        idx + 1,
+                        other_cp,
+                        Severity::Critical,
+                        "Hidden or Bidi Unicode character",
+                    );
+                }
+            } else if cp == 0x200C && !strict_unicode && is_md && has_persian_or_arabic_script(rest)
+            {
+                push_unicode_finding(
+                    findings,
+                    rel,
+                    idx + 1,
+                    0x200C,
+                    Severity::Low,
+                    "Contextual Persian/Arabic ZWNJ (U+200C) in markdown",
+                );
+                let without_zwnj = rest.replace('\u{200C}', "");
+                if let Some(other_cp) = scan_hidden_unicode(&without_zwnj) {
                     push_unicode_finding(
                         findings,
                         rel,

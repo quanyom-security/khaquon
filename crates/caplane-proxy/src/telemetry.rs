@@ -43,6 +43,7 @@ pub struct ReceiptLedger {
     pub receipts: Vec<ReceiptV2>,
     pub siem_events: Vec<SiemEvent>,
     pub spans: Vec<OtelSpan>,
+    log_path: Option<std::path::PathBuf>,
 }
 
 impl ReceiptLedger {
@@ -56,6 +57,7 @@ impl ReceiptLedger {
             receipts: Vec::new(),
             siem_events: Vec::new(),
             spans: Vec::new(),
+            log_path: None,
         }
     }
 
@@ -138,7 +140,14 @@ impl ReceiptLedger {
             duration_us,
         });
         self.receipts.push(receipt.clone());
+        if let Some(ref log_path) = self.log_path {
+            append_receipt_jsonl(log_path, &receipt)?;
+        }
         Ok(receipt)
+    }
+
+    pub fn set_receipt_log_path(&mut self, path: std::path::PathBuf) {
+        self.log_path = Some(path);
     }
 
     pub fn checkpoint_for_session(&self, session_id: &str) -> Option<ChainCheckpoint> {
@@ -160,4 +169,24 @@ impl ReceiptLedger {
         }
         Ok(out)
     }
+}
+
+/// Append one signed `ReceiptV2` JSON line with safe Unix permissions (`0o600`) and `sync_all()`.
+pub fn append_receipt_jsonl(path: &std::path::Path, receipt: &ReceiptV2) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| ProxyError::Internal(format!("open receipt log: {e}")))?;
+    let line = serde_json::to_string(receipt).map_err(|e| ProxyError::Internal(e.to_string()))?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.sync_all())
+        .map_err(|e| ProxyError::Internal(format!("write receipt log: {e}")))
 }

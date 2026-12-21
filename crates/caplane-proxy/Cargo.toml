@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "Khaquon stateless 2026-07-28 MCP security proxy (stdio + Streamable HTTP)."
 
+[[bin]]
+name = "caplane-proxy"
+path = "src/main.rs"
+
 [lints]
 workspace = true
 

@@ -913,3 +913,76 @@ fn sql_001_requires_sql_clause_syntax_with_interpolation() {
         ]
     );
 }
+
+#[test]
+fn qym_042_localized_readme_excluded_and_persian_zwnj_contextual_without_masking() {
+    use caplane_scan::model::Severity;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("README.fa.md"), "host = '0.0.0.0'\n").unwrap();
+    fs::write(dir.path().join("README.zh-CN.md"), "host = '0.0.0.0'\n").unwrap();
+    fs::write(dir.path().join("app.py"), "host = '0.0.0.0'\n").unwrap();
+    // Legitimate Persian ZWNJ in markdown -> Low (not Critical)
+    fs::write(dir.path().join("guide.md"), "می\u{200C}شود\n").unwrap();
+    // Same Persian line WITH bidi override U+202E -> Critical MUST still fire!
+    fs::write(
+        dir.path().join("attack_bidi.md"),
+        "می\u{200C}شود \u{202E}evil\n",
+    )
+    .unwrap();
+    // Isolate bidi U+2066 and tag char U+E0001 -> always Critical!
+    fs::write(dir.path().join("attack_isolate.md"), "ok \u{2066}bad\n").unwrap();
+    fs::write(dir.path().join("attack_tag.md"), "ok \u{E0001}bad\n").unwrap();
+    // U+200C in non-Persian markdown or code -> Critical!
+    fs::write(dir.path().join("ascii_zwnj.md"), "abc\u{200C}def\n").unwrap();
+    fs::write(dir.path().join("code_zwnj.py"), "x = 'می\u{200C}شود'\n").unwrap();
+
+    let excl = run_scan(&ScanOptions {
+        target: dir.path().to_path_buf(),
+        exclude_tests_docs: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let net_files: Vec<&str> = excl
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "KHAQ-NET-001")
+        .map(|f| f.file.as_str())
+        .collect();
+    assert_eq!(net_files, vec!["app.py"]);
+
+    let fa_zwnj = excl
+        .findings
+        .iter()
+        .find(|f| f.file == "guide.md" && f.evidence == "codepoint=U+200C")
+        .unwrap();
+    assert_eq!(fa_zwnj.severity, Severity::Low);
+
+    for (fname, cp) in [
+        ("attack_bidi.md", "codepoint=U+202E"),
+        ("attack_isolate.md", "codepoint=U+2066"),
+        ("attack_tag.md", "codepoint=U+E0001"),
+        ("ascii_zwnj.md", "codepoint=U+200C"),
+        ("code_zwnj.py", "codepoint=U+200C"),
+    ] {
+        let hit = excl
+            .findings
+            .iter()
+            .find(|f| f.file == fname && f.evidence == cp)
+            .unwrap_or_else(|| panic!("missing {cp} in {fname}"));
+        assert_eq!(hit.severity, Severity::Critical, "{fname} {cp}");
+    }
+
+    let strict = run_scan(&ScanOptions {
+        target: dir.path().to_path_buf(),
+        strict_unicode: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let fa_strict = strict
+        .findings
+        .iter()
+        .find(|f| f.file == "guide.md" && f.evidence == "codepoint=U+200C")
+        .unwrap();
+    assert_eq!(fa_strict.severity, Severity::Critical);
+}

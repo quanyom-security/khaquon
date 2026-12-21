@@ -465,3 +465,114 @@ fn duplicate_flags_and_empty_pubkey_fail_closed() {
     assert!(!empty_pk.status.success());
     assert!(String::from_utf8_lossy(&empty_pk.stderr).contains("--pubkey cannot be empty"));
 }
+
+#[test]
+fn one_byte_payload_sig_flip_reorder_and_wrong_key_all_fail() {
+    let fx = Fixture::new();
+    let key = Keypair::generate();
+    let wrong_key = Keypair::generate();
+    let (jsonl, _terminal, pubkey) = v2_chain(&key);
+    let orig_path = fx.write("valid.jsonl", &jsonl);
+    let p_orig = orig_path.to_string_lossy();
+
+    // (a) Valid chain -> exit 0
+    let ok = verify(&[
+        p_orig.as_ref(),
+        "--v2",
+        "--session",
+        "session-1",
+        "--pubkey",
+        &pubkey,
+    ]);
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // (b) 1-byte flip in receipt payload -> exit != 0
+    let mut lines: Vec<serde_json::Value> = jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut payload_tampered = lines.clone();
+    let pstr = payload_tampered[0]["payload_canonical_json"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut pbytes = pstr.into_bytes();
+    let pos = pbytes.len() - 2;
+    pbytes[pos] = if pbytes[pos] == b'1' { b'2' } else { b'1' };
+    payload_tampered[0]["payload_canonical_json"] =
+        serde_json::Value::String(String::from_utf8(pbytes).unwrap());
+    let pay_jsonl = payload_tampered
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let pay_path = fx.write("tamper_payload.jsonl", &pay_jsonl);
+    let bad_pay = verify(&[
+        pay_path.to_string_lossy().as_ref(),
+        "--v2",
+        "--session",
+        "session-1",
+        "--pubkey",
+        &pubkey,
+    ]);
+    assert!(!bad_pay.status.success(), "1-byte payload flip must fail");
+
+    // (c) 1-byte flip in receipt signature -> exit != 0
+    let mut sig_tampered = lines.clone();
+    let sstr = sig_tampered[0]["sig"].as_str().unwrap().to_string();
+    let mut sbytes = sstr.into_bytes();
+    sbytes[0] = if sbytes[0] == b'a' { b'b' } else { b'a' };
+    sig_tampered[0]["sig"] = serde_json::Value::String(String::from_utf8(sbytes).unwrap());
+    let sig_jsonl = sig_tampered
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let sig_path = fx.write("tamper_sig.jsonl", &sig_jsonl);
+    let bad_sig = verify(&[
+        sig_path.to_string_lossy().as_ref(),
+        "--v2",
+        "--session",
+        "session-1",
+        "--pubkey",
+        &pubkey,
+    ]);
+    assert!(!bad_sig.status.success(), "1-byte sig flip must fail");
+
+    // (d) Reordered chain -> exit != 0
+    lines.reverse();
+    let reord_jsonl = lines
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let reord_path = fx.write("reordered.jsonl", &reord_jsonl);
+    let bad_reord = verify(&[
+        reord_path.to_string_lossy().as_ref(),
+        "--v2",
+        "--session",
+        "session-1",
+        "--pubkey",
+        &pubkey,
+    ]);
+    assert!(!bad_reord.status.success(), "reordered chain must fail");
+
+    // (e) Wrong public key -> exit != 0
+    let wrong_pk = wrong_key.verifying_key_hex();
+    let bad_key = verify(&[
+        p_orig.as_ref(),
+        "--v2",
+        "--session",
+        "session-1",
+        "--pubkey",
+        &wrong_pk,
+    ]);
+    assert!(!bad_key.status.success(), "wrong pubkey must fail");
+}

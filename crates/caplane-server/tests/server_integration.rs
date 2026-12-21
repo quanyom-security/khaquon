@@ -118,7 +118,7 @@ fn server_enforces_loopback_csp_rbac_csrf_cookies_and_compliance_exports() {
         &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
     );
     assert!(idx.starts_with("HTTP/1.1 200 OK"));
-    assert!(idx.contains("Content-Security-Policy: default-src 'self'"));
+    assert!(idx.contains("Content-Security-Policy: default-src 'none'; script-src 'self'"));
     assert!(!idx.contains("innerHTML"));
 
     let rebind = send(addr, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n");
@@ -390,7 +390,7 @@ fn xss_payload_served_under_strict_csp_and_static_js_has_no_inner_html() {
     );
     assert!(status.starts_with("HTTP/1.1 200 OK"));
     assert!(status.contains("Content-Type: application/json"));
-    assert!(status.contains("Content-Security-Policy: default-src 'self'"));
+    assert!(status.contains("Content-Security-Policy: default-src 'none'; script-src 'self'"));
     assert!(status.contains("X-Content-Type-Options: nosniff"));
 
     let js = send(
@@ -516,7 +516,7 @@ fn oversized_body_and_smuggling_headers_rejected_without_panic() {
     let too_big = send(
         addr,
         &format!(
-            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Length: 999999\r\n\r\n"
+            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Length: 1048577\r\n\r\n"
         ),
     );
     assert!(too_big.starts_with("HTTP/1.1 413 Payload Too Large"));

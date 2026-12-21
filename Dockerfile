@@ -9,6 +9,7 @@ FROM debian:bookworm-slim AS runtime
 RUN groupadd --system --gid 10001 khaquon \
     && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin khaquon
 COPY --from=builder /src/target/release/khaquon /usr/local/bin/khaquon
+COPY --from=builder /src/target/release/caplane-proxy /usr/local/bin/caplane-proxy
 COPY --from=builder /src/target/release/caplane-scan /usr/local/bin/caplane-scan
 COPY --from=builder /src/target/release/caplane-verify /usr/local/bin/caplane-verify
 USER 10001:10001

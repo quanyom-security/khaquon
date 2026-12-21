@@ -26,6 +26,13 @@ impl ToolPinStore {
         hash
     }
 
+    pub fn insert_hash(&mut self, tool: &str, sha256_hex: String) {
+        let lower = sha256_hex.to_ascii_lowercase();
+        if lower.len() == 64 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.pins.insert(tool.to_string(), lower);
+        }
+    }
+
     pub fn verify(&self, tool: &str, observed_schema_json: &str) -> Result<()> {
         let Some(expected) = self.pins.get(tool) else {
             return Err(ProxyError::RugPullDetected(format!(

@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_BODY_BYTES: usize = 128 * 1024;
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const CSP_HEADER: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -160,6 +160,7 @@ pub fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ControlPlaneSt
     let mut api_key: Option<String> = None;
     let mut csrf_hdr: Option<String> = None;
     let mut content_len: Option<usize> = None;
+    let mut forwarded_proto: Option<String> = None;
 
     loop {
         let h_bytes = match read_line_bounded(&mut reader, MAX_HEADER_BYTES) {
@@ -297,6 +298,9 @@ pub fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ControlPlaneSt
             }
             "x-csrf-token" => {
                 set_unique!(csrf_hdr, "X-Csrf-Token");
+            }
+            "x-forwarded-proto" => {
+                forwarded_proto = Some(val.to_ascii_lowercase());
             }
             _ => {}
         }
@@ -440,7 +444,13 @@ pub fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ControlPlaneSt
                 return;
             };
             let (raw_cookie, csrf) = st.auth.create_session(role, now, 3_600_000);
-            let set_cookie = format!("khaquon_sid={raw_cookie}; HttpOnly; SameSite=Strict; Path=/");
+            let secure_attr = if forwarded_proto.as_deref() == Some("https") {
+                "; Secure"
+            } else {
+                ""
+            };
+            let set_cookie =
+                format!("khaquon_sid={raw_cookie}; HttpOnly; SameSite=Strict{secure_attr}; Path=/");
             let resp = json!({ "role": role, "csrfToken": csrf }).to_string();
             write_response(
                 &mut stream,
@@ -518,6 +528,100 @@ pub fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ControlPlaneSt
             }
         }
 
+        if method == "POST" && !st.auth.check_mutate_rate_limit(&peer_ip, now) {
+            write_response(
+                &mut stream,
+                429,
+                "application/json",
+                r#"{"error":"rate limit exceeded"}"#,
+                &[],
+            );
+            return;
+        }
+
+        if method == "POST" && path == "/api/logout" {
+            if let Some(sid) = extract_cookie(cookie.as_deref(), "khaquon_sid") {
+                st.auth.remove_session(sid);
+            }
+            write_response(
+                &mut stream,
+                200,
+                "application/json",
+                r#"{"ok":true}"#,
+                &[(
+                    "Set-Cookie",
+                    "khaquon_sid=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/",
+                )],
+            );
+            return;
+        }
+
+        if method == "POST"
+            && path.starts_with("/api/approvals/")
+            && (path.ends_with("/approve") || path.ends_with("/deny"))
+        {
+            if !role.can_approve() {
+                write_response(
+                    &mut stream,
+                    403,
+                    "application/json",
+                    r#"{"error":"role lacks approver permission"}"#,
+                    &[],
+                );
+                return;
+            }
+            let rest = &path["/api/approvals/".len()..];
+            let (id, decision) = if let Some(prefix) = rest.strip_suffix("/approve") {
+                (prefix, "approve")
+            } else if let Some(prefix) = rest.strip_suffix("/deny") {
+                (prefix, "deny")
+            } else {
+                write_response(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid approval route"}"#,
+                    &[],
+                );
+                return;
+            };
+            if id.is_empty() || id.contains('/') || !st.pending_approvals.contains_key(id) {
+                write_response(
+                    &mut stream,
+                    404,
+                    "application/json",
+                    r#"{"error":"approval not found"}"#,
+                    &[],
+                );
+                return;
+            }
+            let removed = st.pending_approvals.remove(id);
+            st.approval_decisions
+                .insert(id.to_string(), decision.to_string());
+            st.events.push(json!({
+                "timestampUnixMs": now,
+                "kind": "approval_decision",
+                "approvalId": id,
+                "decision": decision,
+                "role": role,
+                "tool": removed.as_ref().map(|r| r.tool.as_str()).unwrap_or(""),
+            }));
+            st.receipts.push(json!({
+                "timestampUnixMs": now,
+                "approvalId": id,
+                "decision": decision,
+                "role": role,
+            }));
+            write_response(
+                &mut stream,
+                200,
+                "application/json",
+                &json!({ "ok": true, "approvalId": id, "decision": decision }).to_string(),
+                &[],
+            );
+            return;
+        }
+
         match (method, path) {
             ("GET", "/api/status") if role.can_read_inventory() => {
                 let pending: Vec<_> = st.pending_approvals.values().cloned().collect();
@@ -530,6 +634,27 @@ pub fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ControlPlaneSt
                 })
                 .to_string();
                 write_response(&mut stream, 200, "application/json", &body, &[]);
+                return;
+            }
+            ("GET", "/api/events") if role.can_read_inventory() => {
+                let body = json!({ "events": st.events }).to_string();
+                write_response(&mut stream, 200, "application/json", &body, &[]);
+                return;
+            }
+            ("GET", "/api/receipts") if role.can_read_inventory() => {
+                let body = json!({ "receipts": st.receipts }).to_string();
+                write_response(&mut stream, 200, "application/json", &body, &[]);
+                return;
+            }
+            ("GET", "/api/cbom") if role.can_export_compliance() => st.cbom_root.clone(),
+            ("GET", "/api/cbom") => {
+                write_response(
+                    &mut stream,
+                    403,
+                    "application/json",
+                    r#"{"error":"role lacks auditor permission"}"#,
+                    &[],
+                );
                 return;
             }
             ("POST", "/api/approvals/decide") if role.can_approve() => {
