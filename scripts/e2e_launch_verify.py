@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reusable self-cleaning end-to-end launch verifier for Khaquon v0.2.0.
+"""Reusable self-cleaning end-to-end launch verifier for Khaquon v0.2.1.
 
 Tests:
 1. All 5 release binaries exist (khaquon, caplane-proxy, caplane-scan, caplane-verify, caplane-bench).

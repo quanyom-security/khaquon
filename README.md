@@ -29,9 +29,9 @@ cargo run -p caplane-server -- serve --bind 127.0.0.1:8484
 ```
 
 ### Install a Published Release or Build From Source
-- **Published `v0.2.0` release (Windows x86_64):** https://github.com/harindhranathreddy09-boop/khaquon/releases/tag/v0.2.0 (five `.exe` binaries + `SHA256SUMS`).
-- **Fail-closed installers:** `iwr -useb https://quanyom.com/install.ps1 | iex` (PowerShell) or `curl -fsSL https://quanyom.com/install.sh | sh` (Git Bash / MSYS2 / Cygwin; fails closed on Linux/macOS until Unix archives are published). Both verify `SHA256SUMS` before installing.
-- **Local release staging:** `scripts/release.sh dist` builds and stages all five binaries plus `SHA256SUMS` without publishing. `.github/workflows/release.yml` builds a 5-target archive matrix (Linux x86_64/aarch64, macOS x86_64/aarch64, Windows x86_64) when a `v*` tag is pushed.
+- **Published `v0.2.1` release (Linux, macOS, Windows):** https://github.com/harindhranathreddy09-boop/khaquon/releases/tag/v0.2.1 - Linux x86_64/aarch64 and macOS x86_64/aarch64 `.tar.gz` archives, a Windows x86_64 `.zip` archive, five flat Windows x86_64 `.exe` binaries, and a combined `SHA256SUMS` (10 artifacts).
+- **Fail-closed installers:** `iwr -useb https://quanyom.com/install.ps1 | iex` (Windows PowerShell; five flat `.exe` binaries) or `curl -fsSL https://quanyom.com/install.sh | sh` (Linux/macOS x86_64/aarch64 from the verified `.tar.gz` archive; Git Bash / MSYS2 / Cygwin from the verified flat `.exe` binaries; unsupported platforms fail closed with source-build steps). Both verify `SHA256SUMS` before installing.
+- **Local release staging and automation:** `scripts/release.sh dist` builds and stages all five local binaries plus `SHA256SUMS` without publishing. `.github/workflows/release.yml` builds the 5-target archive matrix (Linux x86_64/aarch64, macOS x86_64/aarch64, Windows x86_64) on `v*` tags and publishes archives, flat Windows binaries, and the combined `SHA256SUMS` to GitHub Releases (published for `v0.2.1`).
 
 ### Documentation
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - crates, trust boundaries, and request flow.
