@@ -1096,3 +1096,24 @@ fn verify_skill_reports_blast_radius_capabilities_and_unpinned_packages() {
         .capabilities_detected
         .contains(&"unicode_concealment".to_string()));
 }
+
+#[test]
+fn pqc_status_cli_reports_honest_stub_and_rejects_extra_args() {
+    let ok = Command::new(bin()).arg("pqc-status").output().unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let v: Value = serde_json::from_slice(&ok.stdout).expect("valid JSON");
+    assert_eq!(v["active_alg"], "ed25519");
+    assert_eq!(v["fips_validated"], false);
+    assert_eq!(v["nist_kats_pinned"], false);
+    assert_eq!(v["downgrade_permitted"], false);
+
+    let bad = Command::new(bin())
+        .args(["pqc-status", "--unexpected"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}

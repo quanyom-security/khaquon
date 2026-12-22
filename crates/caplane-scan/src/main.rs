@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use caplane_receipts::pqc::describe_pqc_status;
 use caplane_receipts::{
     parse_receipt_json, parse_receipt_v2_json, validate_trust_bundle, verify_chain,
     verify_chain_v2, verify_chain_with_checkpoint, verify_chain_with_checkpoint_v2,
@@ -31,6 +32,7 @@ Usage:\n\
   caplane-scan verify-receipts <receipts.jsonl> [--v2] [--pubkey <hex>] [--genesis <str>]\n\
                                [--checkpoint <file>] [--trust-bundle <file>] [--session <id>]\n\
                                [--at-unix-ms <ms>]\n\
+  caplane-scan pqc-status\n\
   caplane-scan self-test\n\
 \n\
 Exit codes: 0 = OK, 1 = findings/fail verdict above threshold, 2 = usage/io/verification error.\n"
@@ -458,6 +460,16 @@ fn dispatch(raw: &[String]) -> Result<i32> {
         "cbom" => cmd_cbom(&raw[1..]),
         "verify-skill" => cmd_verify_skill(&raw[1..]),
         "verify-receipts" => cmd_verify_receipts(&raw[1..]),
+        "pqc-status" => {
+            if raw.len() != 1 {
+                return Err(ScanError::Usage("pqc-status takes no arguments".into()));
+            }
+            let st = describe_pqc_status();
+            let rendered =
+                serde_json::to_string_pretty(&st).map_err(|e| ScanError::Parse(e.to_string()))?;
+            println!("{rendered}");
+            Ok(0)
+        }
         "self-test" => {
             if raw.len() != 1 {
                 return Err(ScanError::Usage("self-test takes no arguments".into()));

@@ -80,6 +80,40 @@ pub struct CbomTargetComponent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PqcMandateStatus {
+    pub id: String,
+    pub jurisdiction: String,
+    pub reference: String,
+    pub observed_status: String,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PqcComplianceSummary {
+    pub assessment: String,
+    pub legal_applicability: String,
+    pub classical_only_surfaces: usize,
+    pub pqc_assets_observed: usize,
+    pub mandates: Vec<PqcMandateStatus>,
+    pub caveat: String,
+}
+
+impl Default for PqcComplianceSummary {
+    fn default() -> Self {
+        Self {
+            assessment: "not-assessed".to_string(),
+            legal_applicability: "not-assessed".to_string(),
+            classical_only_surfaces: 0,
+            pqc_assets_observed: 0,
+            mandates: Vec::new(),
+            caveat: "No CBOM was generated; no compliance conclusion is implied.".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CbomDocument {
     pub bom_format: String,
     pub spec_version: String,
@@ -89,6 +123,8 @@ pub struct CbomDocument {
     pub components: Vec<CbomComponent>,
     pub files_scanned: usize,
     pub surfaces_covered: Vec<String>,
+    #[serde(default)]
+    pub pqc_compliance_summary: PqcComplianceSummary,
 }
 
 struct CryptoRule {
@@ -301,6 +337,74 @@ fn is_cbom_extension(path: &Path) -> bool {
     )
 }
 
+fn build_pqc_summary(components: &[CbomComponent]) -> PqcComplianceSummary {
+    let classical_only = components
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.crypto_properties
+                    .algorithm_properties
+                    .quantum_status
+                    .as_str(),
+                "broken"
+                    | "vulnerable-legacy"
+                    | "quantum-vulnerable"
+                    | "quantum-vulnerable-classical-strong"
+            )
+        })
+        .count();
+    let pqc_observed = components
+        .iter()
+        .filter(|c| c.bom_ref == "algo-ml-dsa" || c.bom_ref == "algo-ml-kem")
+        .count();
+    let (observed_status, rationale) = if pqc_observed > 0 {
+        (
+            "pqc-reference-observed-verify-validation",
+            "A PQC algorithm reference was observed statically; this does not prove the implementation, key sizes, or module validation.",
+        )
+    } else if classical_only > 0 {
+        (
+            "classical-only-gap-observed",
+            "Only classical or legacy cryptography was observed; treat as a migration-planning signal, not an audit finding.",
+        )
+    } else {
+        (
+            "no-cryptographic-assets-observed",
+            "No cryptography matched the static rule set; absence of a detection is not evidence of compliance.",
+        )
+    };
+    let mandates = [
+        ("OMB-M-26-15", "US-OMB", "OMB M-26-15"),
+        ("CNSA-2.0", "US-NSA", "CNSA 2.0"),
+        ("NIST-IR-8547", "US-NIST", "NIST IR 8547"),
+        ("EU-PQC", "EU", "EU post-quantum transition guidance"),
+        ("UK-NCSC-PQC", "UK-NCSC", "UK NCSC post-quantum guidance"),
+        (
+            "IN-CII-PQC",
+            "IN-CERT-In",
+            "India CII post-quantum guidance",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, jurisdiction, reference)| PqcMandateStatus {
+        id: id.to_string(),
+        jurisdiction: jurisdiction.to_string(),
+        reference: reference.to_string(),
+        observed_status: observed_status.to_string(),
+        rationale: rationale.to_string(),
+    })
+    .collect();
+
+    PqcComplianceSummary {
+        assessment: "static-heuristic-not-certification".to_string(),
+        legal_applicability: "not-assessed".to_string(),
+        classical_only_surfaces: classical_only,
+        pqc_assets_observed: pqc_observed,
+        mandates,
+        caveat: "Policy references are mapped to static CBOM observations only. This is not legal advice, not an audit, and not evidence of FIPS 140-3 validation or regulatory compliance.".to_string(),
+    }
+}
+
 pub fn generate_cbom(root: &Path) -> Result<CbomDocument> {
     let (canon_root, files, _skipped) = collect_files(root, DEFAULT_MAX_FILES)?;
     let regexes = compiled_rules();
@@ -370,6 +474,8 @@ pub fn generate_cbom(root: &Path) -> Result<CbomDocument> {
         &serial_hex[20..32]
     );
 
+    let pqc_compliance_summary = build_pqc_summary(&components);
+
     Ok(CbomDocument {
         bom_format: "CycloneDX".to_string(),
         spec_version: "1.7".to_string(),
@@ -400,6 +506,7 @@ pub fn generate_cbom(root: &Path) -> Result<CbomDocument> {
             "6-csprng-entropy".into(),
             "7-key-storage".into(),
         ],
+        pqc_compliance_summary,
     })
 }
 
@@ -422,5 +529,70 @@ pub fn render_cbom_terminal(doc: &CbomDocument) -> String {
             c.evidence.occurrences.len()
         ));
     }
+    let s = &doc.pqc_compliance_summary;
+    out.push_str(&format!(
+        "  PQC mandates: {} ({} classical-only, {} PQC asset types; not a certification)\n",
+        s.assessment, s.classical_only_surfaces, s.pqc_assets_observed
+    ));
+    for m in &s.mandates {
+        out.push_str(&format!(
+            "    {} ({}): {}\n",
+            m.id, m.jurisdiction, m.observed_status
+        ));
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pqc_summary_flags_classical_only_without_certifying() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[dependencies]\nrsa = \"0.9\"\nsha2 = \"0.10\"\n",
+        )
+        .unwrap();
+        let doc = generate_cbom(dir.path()).unwrap();
+        assert_eq!(
+            doc.pqc_compliance_summary.assessment,
+            "static-heuristic-not-certification"
+        );
+        assert_eq!(
+            doc.pqc_compliance_summary.legal_applicability,
+            "not-assessed"
+        );
+        assert!(doc.pqc_compliance_summary.classical_only_surfaces > 0);
+        assert_eq!(doc.pqc_compliance_summary.pqc_assets_observed, 0);
+        assert_eq!(doc.pqc_compliance_summary.mandates.len(), 6);
+        assert!(doc
+            .pqc_compliance_summary
+            .mandates
+            .iter()
+            .all(|m| m.observed_status == "classical-only-gap-observed"));
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains("pqcComplianceSummary"));
+        assert!(!json.to_ascii_lowercase().contains("fips certified"));
+        let terminal = render_cbom_terminal(&doc);
+        assert!(terminal.contains("not a certification"));
+    }
+
+    #[test]
+    fn pqc_summary_marks_observed_pqc_reference_without_validation_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "// ML-DSA-65 and ML-KEM-768 migration notes\n",
+        )
+        .unwrap();
+        let doc = generate_cbom(dir.path()).unwrap();
+        assert!(doc.pqc_compliance_summary.pqc_assets_observed > 0);
+        assert!(doc
+            .pqc_compliance_summary
+            .mandates
+            .iter()
+            .all(|m| m.observed_status == "pqc-reference-observed-verify-validation"));
+    }
 }

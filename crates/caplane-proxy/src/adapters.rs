@@ -52,7 +52,10 @@ impl A2aDelegationEnvelope {
                 "A2A envelope missing required identity field".into(),
             ));
         }
-        if self.current_hop >= self.max_hops || self.max_hops > 16 {
+        if self.max_hops == 0
+            || self.max_hops > crate::a2a::MAX_A2A_HOPS
+            || self.current_hop >= self.max_hops
+        {
             return Err(ProxyError::Forbidden(
                 "A2A delegation hop limit exceeded".into(),
             ));
@@ -65,6 +68,25 @@ impl A2aDelegationEnvelope {
         ] {
             if scan_hidden_unicode(s).is_some() || s.chars().any(char::is_control) {
                 return Err(ProxyError::BadRequest("A2A envelope unsafe unicode".into()));
+            }
+        }
+        if self.scope.is_empty() || self.scope.len() > 64 {
+            return Err(ProxyError::Forbidden("A2A invalid scope set".into()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for s in &self.scope {
+            if s.is_empty()
+                || s.len() > 128
+                || s.contains('*')
+                || s.chars().any(char::is_control)
+                || scan_hidden_unicode(s).is_some()
+            {
+                return Err(ProxyError::Forbidden(
+                    "A2A invalid or wildcard scope".into(),
+                ));
+            }
+            if !seen.insert(s.as_str()) {
+                return Err(ProxyError::BadRequest("A2A duplicate scope".into()));
             }
         }
         Ok(())

@@ -1,0 +1,134 @@
+# Khaquon Enterprise VPC Reference Deployment (`Phase 6`)
+# Hardened defaults: non-root uid=10001, read-only rootfs, drop ALL caps,
+# seccomp RuntimeDefault, zero ambient secrets, default-deny NetworkPolicy
+# explicitly blocking cloud metadata 169.254.169.254/32.
+#
+# NOTE: Replace image digest and KMS/HSM secret refs before cluster rollout.
+# External gates (SPIFFE/mTLS CA, live Firecracker boot, FIPS ML-DSA-65,
+# third-party pentest, SOC 2 Type II) remain unverified/planned.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: khaquon-vpc
+  labels:
+    app.kubernetes.io/part-of: khaquon
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: khaquon-proxy
+  namespace: khaquon-vpc
+  labels:
+    app.kubernetes.io/name: khaquon-proxy
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: khaquon-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: khaquon-proxy
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: caplane-proxy
+          # Pin to a verified immutable sha256 digest before production use.
+          image: ghcr.io/quanyom-security/khaquon:v0.2.1
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/caplane-proxy
+            - --http-listen
+            - 127.0.0.1:8585
+            - --upstream
+            - http://127.0.0.1:8586/mcp
+            - --policy
+            - /etc/khaquon/policy.json
+            - --receipt-log
+            - /var/lib/khaquon/receipts.jsonl
+            - --mode
+            - enforce
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "64Mi"
+            limits:
+              cpu: "1000m"
+              memory: "256Mi"
+          env:
+            # Secretless placeholder: inject via External Secrets / KMS / HSM CSI driver.
+            - name: KHAQUON_SIGNING_KEY_HEX
+              valueFrom:
+                secretKeyRef:
+                  name: khaquon-kms-signing-key
+                  key: ed25519-seed-hex
+                  optional: true
+          volumeMounts:
+            - name: policy-ro
+              mountPath: /etc/khaquon
+              readOnly: true
+            - name: receipts
+              mountPath: /var/lib/khaquon
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: policy-ro
+          configMap:
+            name: khaquon-policy
+        - name: receipts
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: khaquon-default-deny
+  namespace: khaquon-vpc
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    # Allow DNS only; explicitly exclude cloud metadata endpoint 169.254.169.254/32.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Permit VPC-internal / approved upstream egress while hard-blocking link-local metadata & RFC1918 leaks.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443

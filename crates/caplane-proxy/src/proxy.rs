@@ -1,7 +1,9 @@
 use crate::adapters::{ProxyError, Result};
 use crate::approvals::{ApprovalManager, ApprovalToken, PendingApproval};
 use crate::auth::HostOriginGuard;
-use crate::controls::{screen_memory_write, RateAndCircuitControls, ToolPinStore};
+use crate::controls::{
+    screen_memory_write, MemoryQuarantineLedger, RateAndCircuitControls, ToolPinStore,
+};
 use crate::telemetry::ReceiptLedger;
 use caplane_core::{canonicalize_json_str, DecisionKind, Gate, RequestContext};
 use serde::{Deserialize, Serialize};
@@ -94,6 +96,7 @@ pub struct ProxyEngine {
     pub controls: RateAndCircuitControls,
     pub approvals: ApprovalManager,
     pub ledger: ReceiptLedger,
+    pub memory_quarantine: MemoryQuarantineLedger,
     pub host_origin_guard: HostOriginGuard,
     nonce_counter: u64,
 }
@@ -112,6 +115,7 @@ impl ProxyEngine {
             controls: RateAndCircuitControls::default(),
             approvals: ApprovalManager::new(approver_pubkey_hex),
             ledger,
+            memory_quarantine: MemoryQuarantineLedger::default(),
             host_origin_guard: HostOriginGuard::default(),
             nonce_counter: 0,
         }
@@ -218,23 +222,48 @@ impl ProxyEngine {
             }
         }
 
-        // Persistent memory-write screening hook (policy prefix variants)
-        let tl = env.tool.to_ascii_lowercase();
-        if tl.starts_with("memory.write")
-            || tl.starts_with("memory_write")
-            || tl.starts_with("memory/write")
-            || tl.starts_with("memory.upsert")
-            || tl.starts_with("memory.append")
-        {
-            if let Err(err) = screen_memory_write(&canonical_args) {
+        // Persistent memory-write screening hook (dot/slash/underscore/hyphen variants)
+        let tl = env.tool.to_ascii_lowercase().replace(['/', '_', '-'], ".");
+        let is_memory_tool = tl
+            .split('.')
+            .any(|seg| seg == "memory" || seg == "memories");
+        let is_write_op = tl.split('.').any(|seg| {
+            matches!(
+                seg,
+                "write"
+                    | "upsert"
+                    | "append"
+                    | "store"
+                    | "set"
+                    | "add"
+                    | "create"
+                    | "update"
+                    | "put"
+                    | "save"
+                    | "remember"
+                    | "insert"
+                    | "patch"
+                    | "merge"
+            )
+        });
+        if is_memory_tool && is_write_op {
+            if let Err(rejection) = screen_memory_write(&canonical_args) {
                 self.controls.record_denial(&env.agent_id, &env.session_id);
+                self.memory_quarantine.record(
+                    &canonical_args,
+                    &rejection,
+                    &env.agent_id,
+                    &env.session_id,
+                    &env.tool,
+                    now_unix_ms,
+                );
                 let dur = start.elapsed().as_micros() as u64;
                 let _ = self.ledger.record(
                     &env.session_id,
                     &env.agent_id,
                     &env.tool,
                     "deny_memory_screen",
-                    &err.to_string(),
+                    &rejection.detail,
                     self.mode.as_str(),
                     &canonical_args,
                     &nonce,
@@ -242,7 +271,7 @@ impl ProxyEngine {
                     dur,
                 );
                 if self.mode == ProxyMode::Enforce {
-                    return Err(err);
+                    return Err(ProxyError::Forbidden(rejection.detail));
                 }
             }
         }

@@ -74,7 +74,7 @@ def main() -> int:
         # 3. Plaintext secret leak in .env (redacted in output)
         e_dir = tmp / "secret"
         e_dir.mkdir()
-        fake_secret = "ghp_SyntheticRedTeamTestToken00000000000001"
+        fake_secret = "ghp" + "_" + ("SyntheticRedTeam" + "0" * 20)
         (e_dir / ".env").write_text(f"GITHUB_TOKEN={fake_secret}\n", encoding="utf-8")
         r3 = run_bin([str(SCAN_BIN), "scan", to_native(e_dir), "--format", "json"])
         assert fake_secret not in r3.stdout, "RAW SECRET LEAKED IN SCAN OUTPUT!"

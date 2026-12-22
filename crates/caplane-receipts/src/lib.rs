@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod merkle;
+pub mod pqc;
 pub mod preparse;
 pub mod v2;
 
