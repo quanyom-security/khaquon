@@ -1,8 +1,10 @@
+use crate::a2a::{A2aDelegationVerifier, SignedA2aEnvelope};
 use crate::adapters::{ProxyError, Result};
 use crate::approvals::{ApprovalManager, ApprovalToken, PendingApproval};
 use crate::auth::HostOriginGuard;
 use crate::controls::{
-    screen_memory_write, MemoryQuarantineLedger, RateAndCircuitControls, ToolPinStore,
+    is_memory_write_tool, memory_write_fingerprint, screen_memory_write, MemoryQuarantineLedger,
+    RateAndCircuitControls, ToolPinStore,
 };
 use crate::telemetry::ReceiptLedger;
 use caplane_core::{canonicalize_json_str, DecisionKind, Gate, RequestContext};
@@ -129,6 +131,45 @@ impl ProxyEngine {
         format!("n-{}", self.nonce_counter)
     }
 
+    /// Execute a tool call authorized by a signed A2A delegation hop.
+    ///
+    /// Binds the delegation envelope to the concrete call before consuming its
+    /// single-use nonce: `target_agent == agent_id`, matching `session_id`,
+    /// signed `tool == env.tool`, and canonical tool args must equal the signed
+    /// `canonical_payload`. Any failure returns without invoking the upstream.
+    pub fn handle_delegated_tool_call(
+        &mut self,
+        verifier: &mut A2aDelegationVerifier,
+        delegation: &SignedA2aEnvelope,
+        env: &ToolCallEnvelope,
+        upstream: &dyn McpUpstream,
+        now_unix_ms: u64,
+    ) -> Result<Value> {
+        if delegation.target_agent != env.agent_id || delegation.session_id != env.session_id {
+            return Err(ProxyError::Forbidden(
+                "A2A delegation binding mismatch (target_agent/session_id)".into(),
+            ));
+        }
+        if delegation.tool != env.tool {
+            return Err(ProxyError::Forbidden(
+                "A2A delegation binding mismatch (tool)".into(),
+            ));
+        }
+        if env.args_json.len() > MAX_BODY_BYTES {
+            return Err(ProxyError::BadRequest("payload exceeds max size".into()));
+        }
+        let canonical_args = canonicalize_json_str(&env.args_json)
+            .map_err(|e| ProxyError::BadRequest(format!("canonicalize failed: {e}")))?
+            .to_canonical_json();
+        if canonical_args != delegation.canonical_payload {
+            return Err(ProxyError::Forbidden(
+                "A2A delegation payload does not match tool args".into(),
+            ));
+        }
+        verifier.verify_and_consume(delegation, now_unix_ms)?;
+        self.handle_tool_call(env, upstream, now_unix_ms)
+    }
+
     /// Execute one stateless 2026-07-28 MCP tool call through the full security pipeline.
     pub fn handle_tool_call(
         &mut self,
@@ -156,6 +197,28 @@ impl ProxyEngine {
         let canonical_args = canonical_val.to_canonical_json();
         let nonce = self.next_nonce(&env.nonce);
 
+        // Persistent memory-write screening (evaluated up front so every receipt
+        // for a rejected memory payload is redacted, including shadow-mode paths).
+        let memory_rejection = if is_memory_write_tool(&env.tool) {
+            screen_memory_write(&canonical_args).err()
+        } else {
+            None
+        };
+        let memory_fingerprint = memory_rejection
+            .as_ref()
+            .map(|_| memory_write_fingerprint(&canonical_args));
+        let args_for_receipt = match (&memory_rejection, &memory_fingerprint) {
+            (Some(rejection), Some(fingerprint)) => json!({
+                "args_redacted": true,
+                "classification": "memory_write_quarantined",
+                "reason_code": rejection.code,
+                "fingerprint_sha256": fingerprint,
+                "args_bytes": canonical_args.len(),
+            })
+            .to_string(),
+            _ => canonical_args.clone(),
+        };
+
         if self.mode == ProxyMode::Lockdown {
             let dur = start.elapsed().as_micros() as u64;
             let _ = self.ledger.record(
@@ -165,7 +228,7 @@ impl ProxyEngine {
                 "deny_lockdown",
                 "proxy in lockdown mode",
                 self.mode.as_str(),
-                &canonical_args,
+                &args_for_receipt,
                 &nonce,
                 now_unix_ms,
                 dur,
@@ -184,7 +247,7 @@ impl ProxyEngine {
                 "block_rug_pull",
                 &err.to_string(),
                 self.mode.as_str(),
-                &canonical_args,
+                &args_for_receipt,
                 &nonce,
                 now_unix_ms,
                 dur,
@@ -212,7 +275,7 @@ impl ProxyEngine {
                 "deny_limit",
                 &err.to_string(),
                 self.mode.as_str(),
-                &canonical_args,
+                &args_for_receipt,
                 &nonce,
                 now_unix_ms,
                 dur,
@@ -222,57 +285,31 @@ impl ProxyEngine {
             }
         }
 
-        // Persistent memory-write screening hook (dot/slash/underscore/hyphen variants)
-        let tl = env.tool.to_ascii_lowercase().replace(['/', '_', '-'], ".");
-        let is_memory_tool = tl
-            .split('.')
-            .any(|seg| seg == "memory" || seg == "memories");
-        let is_write_op = tl.split('.').any(|seg| {
-            matches!(
-                seg,
-                "write"
-                    | "upsert"
-                    | "append"
-                    | "store"
-                    | "set"
-                    | "add"
-                    | "create"
-                    | "update"
-                    | "put"
-                    | "save"
-                    | "remember"
-                    | "insert"
-                    | "patch"
-                    | "merge"
-            )
-        });
-        if is_memory_tool && is_write_op {
-            if let Err(rejection) = screen_memory_write(&canonical_args) {
-                self.controls.record_denial(&env.agent_id, &env.session_id);
-                self.memory_quarantine.record(
-                    &canonical_args,
-                    &rejection,
-                    &env.agent_id,
-                    &env.session_id,
-                    &env.tool,
-                    now_unix_ms,
-                );
-                let dur = start.elapsed().as_micros() as u64;
-                let _ = self.ledger.record(
-                    &env.session_id,
-                    &env.agent_id,
-                    &env.tool,
-                    "deny_memory_screen",
-                    &rejection.detail,
-                    self.mode.as_str(),
-                    &canonical_args,
-                    &nonce,
-                    now_unix_ms,
-                    dur,
-                );
-                if self.mode == ProxyMode::Enforce {
-                    return Err(ProxyError::Forbidden(rejection.detail));
-                }
+        if let Some(rejection) = memory_rejection {
+            self.controls.record_denial(&env.agent_id, &env.session_id);
+            self.memory_quarantine.record(
+                &canonical_args,
+                &rejection,
+                &env.agent_id,
+                &env.session_id,
+                &env.tool,
+                now_unix_ms,
+            );
+            let dur = start.elapsed().as_micros() as u64;
+            let _ = self.ledger.record(
+                &env.session_id,
+                &env.agent_id,
+                &env.tool,
+                "deny_memory_screen",
+                &rejection.detail,
+                self.mode.as_str(),
+                &args_for_receipt,
+                &nonce,
+                now_unix_ms,
+                dur,
+            );
+            if self.mode == ProxyMode::Enforce {
+                return Err(ProxyError::Forbidden(rejection.detail));
             }
         }
 
@@ -300,7 +337,7 @@ impl ProxyEngine {
                     "deny",
                     &decision.reason,
                     self.mode.as_str(),
-                    &canonical_args,
+                    &args_for_receipt,
                     &nonce,
                     now_unix_ms,
                     dur,
@@ -342,7 +379,7 @@ impl ProxyEngine {
                         "step_up",
                         &decision.reason,
                         self.mode.as_str(),
-                        &canonical_args,
+                        &args_for_receipt,
                         &nonce,
                         now_unix_ms,
                         dur,
@@ -363,7 +400,7 @@ impl ProxyEngine {
             "allow",
             &decision.reason,
             self.mode.as_str(),
-            &canonical_args,
+            &args_for_receipt,
             &nonce,
             now_unix_ms,
             dur,

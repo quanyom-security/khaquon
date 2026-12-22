@@ -1,9 +1,19 @@
 # Khaquon Enterprise VPC Reference Deployment (`Phase 6`)
-# Hardened defaults: non-root uid=10001, read-only rootfs, drop ALL caps,
-# seccomp RuntimeDefault, zero ambient secrets, default-deny NetworkPolicy
-# explicitly blocking cloud metadata 169.254.169.254/32.
 #
-# NOTE: Replace image digest and KMS/HSM secret refs before cluster rollout.
+# Hardened defaults: non-root uid=10001, read-only rootfs, drop ALL caps,
+# seccomp RuntimeDefault, zero ambient service-account token, default-deny
+# NetworkPolicy (DNS + same-namespace upstream only; cloud metadata
+# 169.254.169.254/32 is never allowed).
+#
+# REFERENCE ONLY - NOT A CERTIFICATION OR DEPLOYED CUSTOMER ENVIRONMENT.
+# Before rollout:
+#   1. Pin `image:` to a verified immutable @sha256:... digest.
+#   2. Create `khaquon-kms-signing-key` from your KMS/HSM / External Secrets
+#      (the pod fails closed at startup if the Secret is absent).
+#   3. Replace the fail-closed empty `khaquon-policy` ConfigMap with a reviewed
+#      least-privilege policy + SHA-256 tool-schema pins.
+#   4. Point `--upstream` at your real in-cluster/VPC MCP upstream Service.
+#   5. Add an explicit NetworkPolicy egress rule only for approved upstreams.
 # External gates (SPIFFE/mTLS CA, live Firecracker boot, FIPS ML-DSA-65,
 # third-party pentest, SOC 2 Type II) remain unverified/planned.
 apiVersion: v1
@@ -16,6 +26,29 @@ metadata:
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: khaquon-policy
+  namespace: khaquon-vpc
+  labels:
+    app.kubernetes.io/part-of: khaquon
+data:
+  # Fail-closed starter policy: no tools are allowed until an operator adds
+  # reviewed least-privilege entries and tool-schema pins.
+  policy.json: |
+    {
+      "version": 1,
+      "allowed_tools": [],
+      "denied_arg_strings": [],
+      "deny_path_traversal_and_absolute": true,
+      "tool_effects": {},
+      "taint_unknown_sources": true,
+      "roots": {},
+      "tool_pins": {},
+      "egress_allowlist": []
+    }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -23,6 +56,7 @@ metadata:
   namespace: khaquon-vpc
   labels:
     app.kubernetes.io/name: khaquon-proxy
+    app.kubernetes.io/part-of: khaquon
 spec:
   replicas: 2
   selector:
@@ -32,6 +66,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: khaquon-proxy
+        app.kubernetes.io/part-of: khaquon
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -43,24 +78,53 @@ spec:
           type: RuntimeDefault
       containers:
         - name: caplane-proxy
-          # Pin to a verified immutable sha256 digest before production use.
-          image: ghcr.io/quanyom-security/khaquon:v0.2.1
+          # PLACEHOLDER: replace with your signed build pinned to an immutable
+          # @sha256:... digest. No published container image is verified here.
+          image: khaquon-proxy:replace-with-signed-digest
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/caplane-proxy
+          args:
             - --http-listen
-            - 127.0.0.1:8585
+            - 0.0.0.0:8585
+            - --allow-non-loopback
+            # Host/Origin DNS-rebinding allowlist for in-cluster Service callers.
+            # Pod-IP Host headers are rejected by design; use the Service DNS name.
+            - --allowed-host
+            - khaquon-proxy.khaquon-vpc.svc.cluster.local
+            - --allowed-host
+            - khaquon-proxy
             - --upstream
-            - http://127.0.0.1:8586/mcp
+            - http://mcp-upstream.khaquon-vpc.svc.cluster.local:8080/mcp
             - --policy
             - /etc/khaquon/policy.json
             - --receipt-log
             - /var/lib/khaquon/receipts.jsonl
             - --mode
             - enforce
+          ports:
+            - name: http
+              containerPort: 8585
+              protocol: TCP
+          # TCP probes avoid sending a pod-IP Host header that the DNS-rebinding
+          # guard would (correctly) reject.
+          startupProbe:
+            tcpSocket:
+              port: http
+            failureThreshold: 30
+            periodSeconds: 2
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            runAsNonRoot: true
             capabilities:
               drop: ["ALL"]
           resources:
@@ -71,13 +135,13 @@ spec:
               cpu: "1000m"
               memory: "256Mi"
           env:
-            # Secretless placeholder: inject via External Secrets / KMS / HSM CSI driver.
+            # Secretless placeholder: inject via External Secrets / KMS / HSM CSI.
+            # Not optional: the pod fails closed until an operator provisions it.
             - name: KHAQUON_SIGNING_KEY_HEX
               valueFrom:
                 secretKeyRef:
                   name: khaquon-kms-signing-key
                   key: ed25519-seed-hex
-                  optional: true
           volumeMounts:
             - name: policy-ro
               mountPath: /etc/khaquon
@@ -91,11 +155,31 @@ spec:
           configMap:
             name: khaquon-policy
         - name: receipts
+          # Local smoke only: receipts are lost on pod restart. Use a persistent
+          # append-only volume + SIEM shipper for production evidence retention.
           emptyDir:
             sizeLimit: 256Mi
         - name: tmp
           emptyDir:
             sizeLimit: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: khaquon-proxy
+  namespace: khaquon-vpc
+  labels:
+    app.kubernetes.io/name: khaquon-proxy
+    app.kubernetes.io/part-of: khaquon
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: khaquon-proxy
+  ports:
+    - name: http
+      port: 8585
+      targetPort: http
+      protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -107,8 +191,16 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  ingress:
+    # Only the proxy HTTP port is reachable, and only by cluster pods. Narrow
+    # this to your ingress-controller namespace in production.
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8585
   egress:
-    # Allow DNS only; explicitly exclude cloud metadata endpoint 169.254.169.254/32.
+    # DNS only.
     - to:
         - namespaceSelector:
             matchLabels:
@@ -118,17 +210,13 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # Permit VPC-internal / approved upstream egress while hard-blocking link-local metadata & RFC1918 leaks.
+    # Same-namespace MCP upstream only (placeholder Service mcp-upstream:8080).
+    # Because egress is an allowlist, link-local metadata 169.254.169.254/32
+    # and all public/RFC1918 destinations are denied by default.
     - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 169.254.169.254/32
-              - 169.254.0.0/16
-              - 127.0.0.0/8
-              - 10.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
+        - podSelector: {}
       ports:
         - protocol: TCP
-          port: 443
+          port: 8080
+    # For an approved external/VPC upstream, add an explicit ipBlock rule for
+    # that single destination and port. Never allow 0.0.0.0/0 or link-local.

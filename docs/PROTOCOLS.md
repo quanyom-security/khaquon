@@ -10,10 +10,10 @@ Two transports are supported:
    - Proxies newline-delimited JSON-RPC 2.0 messages between stdin/stdout and the upstream child process.
    - Upstream is spawned with `env_clear()` and a sanitized environment (see [ARCHITECTURE.md](ARCHITECTURE.md)). Secret-looking and injection env keys are always stripped, even if copied from the host.
    - Missing upstream binaries report an actionable error (`executable not found`, PATH/full-path guidance) and exit non-zero.
-2. **Loopback Streamable HTTP**: `caplane-proxy --http-listen 127.0.0.1:<port> --upstream <http_url>`
-   - Default refuses non-loopback binds; `Host`/`Origin` checked against DNS-rebinding guard.
+2. **Streamable HTTP (loopback by default)**: `caplane-proxy --http-listen 127.0.0.1:<port> --upstream <http_url>`
+   - Default refuses non-loopback binds (requires explicit `--allow-non-loopback`); `Host`/`Origin` checked against DNS-rebinding guard. `localhost`/`127.0.0.1` are always allowed; any additional bare hostname (for example an in-cluster Kubernetes Service DNS name) must be added with a repeatable `--allowed-host <hostname>` flag (scheme, port, wildcard, userinfo, underscore, and whitespace forms are rejected at startup).
    - `1 MiB` request body cap; `64`-level JSON depth guard; strict JSON parsing (no ambiguous encodings).
-   - Flags: `--policy <path>`, `--receipt-log <path>`, `--mode shadow|enforce|lockdown`.
+   - Flags: `--policy <path>`, `--receipt-log <path>`, `--mode shadow|enforce|lockdown`, `--allow-non-loopback`, `--allowed-host <hostname>` (repeatable).
 
 ### MCP Protocol Version
 
@@ -33,7 +33,21 @@ Two transports are supported:
 - `--receipt-log <path>` is append-only with `0o600` and `sync_all()` on Unix.
 - `caplane-verify` validates chains offline; 1-byte payload/signature tampering, reordering, truncation, and wrong pubkey fail closed.
 - SIEM/OTel record emission and HMAC-signed webhooks are outbound integrations; webhook targets are SSRF-filtered (loopback, RFC1918, link-local, metadata, reserved IPv4/IPv6 ranges, trailing dots).
-- **Non-guarantee:** `ML-DSA-65` post-quantum signatures are a fail-closed stub; only Ed25519 is implemented.
+- **Non-guarantee:** `ML-DSA-65` post-quantum signatures are a fail-closed stub; only Ed25519 is implemented. `caplane-receipts::pqc` exposes the hybrid policy contract (`HybridPolicy`, `HybridSignatureEnvelope`, `verify_hybrid_envelope`, `describe_pqc_status`); `HybridEd25519MlDsa65` and `MlDsa65Only` fail closed with zero silent downgrade, and `caplane-scan pqc-status` reports the current readiness honestly (`fips_validated: false`, `nist_kats_pinned: false`, `downgrade_permitted: false`).
+
+### A2A Delegation (`caplane-proxy::a2a`)
+
+- `SignedA2aEnvelope` binds `caller_agent`, `target_agent`, `session_id`, `task_id`, delegated `scopes`, `parent_scopes`, `lineage`, `current_hop`, `nonce`, `issued_at_unix_ms`, `expires_at_unix_ms`, and `canonical_payload` under an Ed25519 signature over a domain-separated (`CAPLANE-A2A-V1\0`), length-prefixed canonical preimage (no comma/separator ambiguity).
+- `A2aDelegationVerifier` checks: caller registered in a trusted `agent_id -> pubkey` registry; signature; TTL `<= 1 hour`; `current_hop` in `1..=8`; `lineage.len() == current_hop` with last element equal to `caller_agent`; `target_agent == caller_agent` rejected; no duplicate/empty/wildcard scopes; `scopes ⊆ parent_scopes`; payload `<= 64 KiB`; no hidden/control Unicode in string fields; single-use `(session_id, caller_agent, nonce)` replay cache bounded at `50,000` entries.
+- `ProxyEngine::handle_delegated_tool_call` binds the envelope to the concrete call before consuming the nonce: `target_agent == env.agent_id`, matching `session_id`, and canonicalized `env.args_json` equal to the signed `canonical_payload`, then dispatches through the normal policy/receipt pipeline.
+- **Non-guarantee:** this is a local verifier and call-binding contract tested in-process; it is not wired to an external A2A transport, and live `SPIFFE`/mTLS identity remains `STUBBED`.
+
+### Persistent Memory-Write Screening (`caplane-proxy::controls`)
+
+- `screen_memory_write` rejects payloads over `64 KiB` and returns a structured `MemoryScreenRejection { code, detail }` with reason codes `hidden_unicode`, `prompt_injection`, `credential_material`, and `size_cap`.
+- The proxy applies screening to normalized memory-persisting tool names (`memory.*` / `*.memory` / `memories` segments, plus leading/trailing `remember` segments) across `.` / `/` / `_` / `-` separators, rejecting before upstream dispatch.
+- Rejected writes are recorded in a bounded `MemoryQuarantineLedger` (default `10,000` entries, oldest evicted with a counter) containing only the reason code, bounded agent/session/tool labels, timestamp, and a domain-separated SHA-256 fingerprint (`CAPLANE-MEMORY-QUARANTINE-V1\0`) — never raw content or credentials.
+- **Non-guarantee:** deterministic static heuristic screening is defense-in-depth, not a guarantee against all poisoned content, and the ledger is in-memory per process (no persistent cross-process quarantine store).
 
 ## Control Plane HTTP API (`khaquon serve`)
 
@@ -53,7 +67,8 @@ Two transports are supported:
 - `scan --format terminal|json|sarif`
 - **SARIF 2.1.0**: `version: "2.1.0"`, `runs[0].tool.driver.rules[]` with `KHAQ-*` IDs, `defaultConfiguration.level`, `shortDescription.text`, `help.text`, OWASP properties; `runs[0].results[]` with `ruleId`, `level`, `message`, `locations[].physicalLocation.artifactLocation.uri` (percent-encoded) and `region.startLine`.
 - `--output <file>` writes UTF-8 **without** BOM (avoids PowerShell redirection BOM hazards). Output bytes are rejected if they start with a UTF-8 or UTF-16 BOM in tests.
-- `cbom` emits CycloneDX 1.7 JSON (static heuristic; `ML-DSA-65` marked stubbed).
+- `cbom` emits CycloneDX 1.7 JSON (static heuristic; `ML-DSA-65` marked stubbed) with an additive `pqcComplianceSummary` mapping observed static detections to six policy references (OMB M-26-15, CNSA 2.0, NIST IR 8547, EU, UK NCSC, India CII) labelled `static-heuristic-not-certification` with `legal-applicability: not-assessed` — policy references, not legal advice or a compliance assessment.
+- `pqc-status` prints honest JSON readiness for post-quantum signature migration (active `ed25519`; upgrade target `hybrid_ed25519_mldsa65`; `fips_validated: false`; `nist_kats_pinned: false`; `mldsa65_backend_available: false`; `downgrade_permitted: false`).
 - `verify-skill` screens skill/instruction files for hidden Unicode and risky directives.
 - `verify-receipts` delegates to receipt chain verification.
 
@@ -66,5 +81,5 @@ Two transports are supported:
 ## Explicit Non-Guarantees
 
 - No live Firecracker microVM boot in protocol tests (**UNVERIFIED**).
-- No FIPS-validated `ML-DSA-65` or `SPIFFE`/`mTLS` CA (**STUBBED**).
-- No claim of third-party penetration testing or SOC 2 Type II attestation.
+- No FIPS-validated `ML-DSA-65` or `SPIFFE`/`mTLS` CA (**STUBBED**), and no live A2A transport integration.
+- No claim of third-party penetration testing, SOC 2 Type II attestation, live Enterprise VPC deployment, customers, ARR, or signed SI/MSSP partners.

@@ -24,7 +24,7 @@ fn usage() -> &'static str {
 \n\
 Usage:\n\
   caplane-proxy --stdio [--policy <path>] [--receipt-log <path>] [--mode shadow|enforce|lockdown] -- <upstream_cmd> [args...]\n\
-  caplane-proxy --http-listen 127.0.0.1:<port> --upstream <http_url> [--policy <path>] [--receipt-log <path>] [--mode shadow|enforce|lockdown] [--allow-non-loopback]\n\
+  caplane-proxy --http-listen 127.0.0.1:<port> --upstream <http_url> [--policy <path>] [--receipt-log <path>] [--mode shadow|enforce|lockdown] [--allow-non-loopback] [--allowed-host <hostname>]...\n\
 \n\
 Options:\n\
   --policy <path>        JSON policy file (version=1, allowed_tools, tool_effects, tool_pins, denied_arg_strings)\n\
@@ -32,6 +32,8 @@ Options:\n\
   --mode <mode>          shadow | enforce (default) | lockdown\n\
   --signing-key-hex <64> Optional 32-byte Ed25519 seed hex (or env KHAQUON_SIGNING_KEY_HEX)\n\
   --allow-non-loopback   Explicitly permit binding outside 127.0.0.1 / [::1]\n\
+  --allowed-host <host>  Repeatable. Add a bare hostname (e.g. Kubernetes Service DNS) to the\n\
+                         Host/Origin DNS-rebinding allowlist; localhost/127.0.0.1 stay allowed\n\
   --help, -h             Show this help\n"
 }
 
@@ -74,6 +76,39 @@ fn parse_tool_effect(s: &str) -> std::result::Result<ToolEffect, String> {
         "egress" => Ok(ToolEffect::Egress),
         other => Err(format!("unknown tool_effect: {other}")),
     }
+}
+
+/// Validate a bare DNS hostname for the Host/Origin allowlist (no scheme, port, or wildcard).
+fn parse_allowed_host(raw: &str) -> std::result::Result<String, String> {
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return Err("allowed-host must be a non-empty ASCII hostname".into());
+    }
+    if host.contains("://")
+        || host.contains('/')
+        || host.contains(':')
+        || host.contains('@')
+        || host.contains('*')
+        || host.chars().any(char::is_whitespace)
+    {
+        return Err(
+            "allowed-host must be a bare hostname (no scheme, port, wildcard, or whitespace)"
+                .into(),
+        );
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("allowed-host contains an invalid DNS label".into());
+        }
+    }
+    Ok(host)
 }
 
 fn load_policy(path: &PathBuf) -> std::result::Result<(Policy, BTreeMap<String, String>), String> {
@@ -304,6 +339,7 @@ fn main() {
     let mut mode = ProxyMode::Enforce;
     let mut signing_key_hex: Option<String> = None;
     let mut allow_non_loopback = false;
+    let mut allowed_hosts: Vec<String> = Vec::new();
     let mut cmd_after_sep: Vec<String> = Vec::new();
 
     let mut i = 0usize;
@@ -320,6 +356,20 @@ fn main() {
             "--allow-non-loopback" => {
                 allow_non_loopback = true;
                 i += 1;
+            }
+            "--allowed-host" => {
+                let Some(v) = raw_args.get(i + 1) else {
+                    eprintln!("missing value for --allowed-host");
+                    std::process::exit(2);
+                };
+                match parse_allowed_host(v) {
+                    Ok(host) => allowed_hosts.push(host),
+                    Err(e) => {
+                        eprintln!("invalid --allowed-host '{v}': {e}");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
             }
             "--http-listen" => {
                 let Some(v) = raw_args.get(i + 1) else {
@@ -418,6 +468,17 @@ fn main() {
     for (tool, sha_hex) in tool_pins {
         engine.pins.insert_hash(&tool, sha_hex);
     }
+    for host in &allowed_hosts {
+        engine.host_origin_guard.allowed_hosts.insert(host.clone());
+        engine
+            .host_origin_guard
+            .allowed_origins
+            .insert(format!("http://{host}"));
+        engine
+            .host_origin_guard
+            .allowed_origins
+            .insert(format!("https://{host}"));
+    }
 
     eprintln!(
         "caplane-proxy ready (mode={}, pubkey_hex={pubkey_hex})",
@@ -506,7 +567,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::load_policy;
+    use super::{load_policy, parse_allowed_host};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -543,5 +604,28 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let (policy, _) = res.expect("empty egress_allowlist should be allowed");
         assert_eq!(policy.allowed_tools, vec!["read_file"]);
+    }
+
+    #[test]
+    fn allowed_host_accepts_service_dns_and_rejects_injection_forms() {
+        assert_eq!(
+            parse_allowed_host("Khaquon-Proxy.Khaquon-VPC.svc.cluster.local").unwrap(),
+            "khaquon-proxy.khaquon-vpc.svc.cluster.local"
+        );
+        for bad in [
+            "",
+            "https://evil.example.com",
+            "evil.example.com:8443",
+            "127.0.0.1:8585",
+            "*.example.com",
+            "evil.example.com/path",
+            "user@evil.example.com",
+            "-bad.example.com",
+            "bad-.example.com",
+            "bad host",
+            "bad_host.example.com",
+        ] {
+            assert!(parse_allowed_host(bad).is_err(), "must reject {bad:?}");
+        }
     }
 }

@@ -1,0 +1,38 @@
+# DRAFT ONLY — DO NOT AUTO-SUBMIT TO microsoft/winget-pkgs
+# Review publisher metadata, tag visibility (Public repo required), and SHA256 before submitting.
+PackageIdentifier: Quanyom.Khaquon
+PackageVersion: 0.2.1
+PackageLocale: en-US
+Publisher: Quanyom
+PublisherUrl: https://quanyom.com
+PublisherSupportUrl: https://github.com/quanyom-security/khaquon/issues
+PackageName: Khaquon
+PackageUrl: https://github.com/quanyom-security/khaquon
+License: Apache-2.0
+LicenseUrl: https://github.com/quanyom-security/khaquon/blob/main/LICENSE-APACHE
+ShortDescription: Local-first, fail-closed MCP security scanner, CBOM 1.7 generator, proxy, and Ed25519 verifier.
+Tags:
+  - mcp
+  - security
+  - cbom
+  - cyclonedx
+  - cli
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: khaquon-windows-x86_64/khaquon.exe
+        PortableCommandAlias: khaquon
+      - RelativeFilePath: khaquon-windows-x86_64/caplane-scan.exe
+        PortableCommandAlias: caplane-scan
+      - RelativeFilePath: khaquon-windows-x86_64/caplane-proxy.exe
+        PortableCommandAlias: caplane-proxy
+      - RelativeFilePath: khaquon-windows-x86_64/caplane-verify.exe
+        PortableCommandAlias: caplane-verify
+      - RelativeFilePath: khaquon-windows-x86_64/caplane-bench.exe
+        PortableCommandAlias: caplane-bench
+    InstallerUrl: https://github.com/quanyom-security/khaquon/releases/download/v0.2.1/khaquon-windows-x86_64.zip
+    InstallerSha256: b910c84ea7e2511c8d610c704efe761fa3c84cb67300d054111333598fa7ad1c
+ManifestType: singleton
+ManifestVersion: 1.6.0

@@ -38,6 +38,9 @@ cargo run -p caplane-server -- serve --bind 127.0.0.1:8484
 - [docs/PROTOCOLS.md](docs/PROTOCOLS.md) - CLI surfaces, wire protocols, and release pipeline.
 - [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) - local CI, container, systemd, and SIEM/OTel usage.
 - [CHANGELOG.md](CHANGELOG.md) - `0.2.1` hardening and docs changes.
+- [docs/COMPLIANCE_PACKS.md](docs/COMPLIANCE_PACKS.md) - enterprise control-vs-gap matrix (including Phase 6 A2A, memory quarantine, PQC status, and VPC blueprint).
+- [docs/ENTERPRISE_PACKAGING.md](docs/ENTERPRISE_PACKAGING.md) - Enterprise VPC / SI-MSSP / non-dilutive funding packaging (planning only; no customers or ARR claimed).
+- [deploy/enterprise-vpc/README.md](deploy/enterprise-vpc/README.md) - hardened Kubernetes reference blueprint (not deployed to a live cluster).
 
 ### Scanner Noise-Reduction Flags
 - `--exclude-tests-docs` (opt-in): skips `docs/`, `test/`, `tests/`, `__tests__/`, `i18n/`, `*.test.*`, `*.spec.*`, `README.md`, and localized `README.*.md` while recording every skipped path in `skipped_reasons`.
@@ -48,10 +51,10 @@ cargo run -p caplane-server -- serve --bind 127.0.0.1:8484
 
 | Crate | Purpose | License | Maturity / Local Status |
 |---|---|---|---|
-| `caplane-scan` | Offline-first MCP/config/supply-chain scanner (`scan`), CycloneDX 1.7 CBOM (`cbom`), `verify-skill`, `verify-receipts`, `self-test` | Apache-2.0 | **Ready for local triage** (`27` tests; SARIF 2.1.0 rule-catalog/no-BOM output covered; `--online-osv` disabled by default; QYM-042 dogfood: 381/500 repos ok, 0 crashes) |
+| `caplane-scan` | Offline-first MCP/config/supply-chain scanner (`scan`), CycloneDX 1.7 CBOM (`cbom`, with PQC mandate summary), `verify-skill`, `verify-receipts`, `pqc-status`, `self-test` | Apache-2.0 | **Ready for local triage** (`31` tests; SARIF 2.1.0 rule-catalog/no-BOM output covered; `--online-osv` disabled by default; QYM-042 dogfood: 381/500 repos ok, 0 crashes) |
 | `caplane-core` | Strict JSON canonicalizer, typed `ArgSchema` (`PathWithinRoot`, `UrlAllowlist`, `SqlGuard`, `BoundedInt`, `EnumSet`), hidden-Unicode hygiene, per-session taint/temporal `Gate`, `KillSwitch` | Apache-2.0 | **Core library** (`79` tests) |
-| `caplane-receipts` | Ed25519 hash-chained `ReceiptEnvelope` V1 & `ReceiptV2`, checkpoints, trust bundles, Merkle roots with size binding, `caplane-verify` offline CLI | Apache-2.0 | **Core library** (`44` tests; `ML-DSA-65` is `STUBBED`) |
-| `caplane-proxy` | Stateless `2026-07-28` MCP proxy (stdio + loopback Streamable HTTP), PKCE S256, EdDSA JWT, DNS-rebinding guard, vault `env_clear()` + minimal host runtime env keys, actionable spawn errors, fail-closed rejection of unimplemented `egress_allowlist`, tool pinning, single-use approvals, circuit breaker, memory screen, SSRF-safe HMAC webhooks, V2 receipt chaining + SIEM/OTel | Apache-2.0 | **Experimental / Alpha** (`caplane-proxy enforce`; `20` tests; `SPIFFE` is `STUBBED`) |
+| `caplane-receipts` | Ed25519 hash-chained `ReceiptEnvelope` V1 & `ReceiptV2`, checkpoints, trust bundles, Merkle roots with size binding, `caplane-verify` offline CLI, PQC hybrid policy contract | Apache-2.0 | **Core library** (`46` tests; `ML-DSA-65` is `STUBBED`, fail-closed, no silent downgrade) |
+| `caplane-proxy` | Stateless `2026-07-28` MCP proxy (stdio + loopback Streamable HTTP), PKCE S256, EdDSA JWT, DNS-rebinding guard, `--allowed-host` opt-in allowlist, vault `env_clear()` + minimal host runtime env keys, actionable spawn errors, fail-closed rejection of unimplemented `egress_allowlist`, tool pinning, single-use approvals, circuit breaker, memory-write screen + secret-free quarantine ledger, A2A delegation verifier, SSRF-safe HMAC webhooks, V2 receipt chaining + SIEM/OTel | Apache-2.0 | **Experimental / Alpha** (`caplane-proxy enforce`; `31` tests; `SPIFFE` is `STUBBED`) |
 | `caplane-sandbox` | `SandboxBackend` trait, fail-closed `enforce_min_isolation`, argv/egress validation, Wasmtime (`--features wasm`) & Firecracker/KVM (`--features kvm`) adapters | Apache-2.0 | **Experimental / Alpha** (`4` tests; config/gates tested; live Firecracker guest boot **`UNVERIFIED`**) |
 | `caplane-policy-gen` | Least-privilege typed policy diff generator from verified signed shadow `ReceiptV2` JSONL (human review required) | Apache-2.0 | **Experimental / Alpha** (`9` tests) |
 | `caplane-server` | `khaquon serve` loopback control-plane UI/API (obsidian-slate embedded console, `createElement`/`textContent` only, zero CDN, strict CSP, RBAC, hashed `khq_` keys, `HttpOnly; SameSite=Strict` cookies, CSRF, compliance exports, `/manifest.webmanifest` and `/app.css`/`/app.js` aliases) | Apache-2.0 | **Experimental / Alpha** (`17` tests) |
@@ -62,7 +65,8 @@ cargo run -p caplane-server -- serve --bind 127.0.0.1:8484
 - FIPS-validated `ML-DSA-65` module + NIST KATs (currently fail-closed stub).
 - Live Firecracker/libkrun guest boot test with signed kernel/rootfs artifacts (currently `UNVERIFIED`).
 - Continuous fuzzing (`cargo-fuzz`) and broader SAST (`semgrep`) coverage; `cargo-audit` / `cargo-deny` configs are included in `.cargo/audit.toml` and `deny.toml` (with `RUSTSEC-2026-0620` documented ignore for nightly AVX-512 builds on `curve25519-dalek 4.1.3`).
-- SOC 2 Type II attestation and external production deployment validation.
+- SOC 2 Type II attestation and external production deployment validation (the `deploy/enterprise-vpc/` references are syntax-checked blueprints, not a deployed customer environment).
+- Enterprise VPC customers, ARR, signed SI/MSSP partners, cloud credits, and patent rebates are business goals, not claimed results.
 
 ## License
 Licensed under the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)).

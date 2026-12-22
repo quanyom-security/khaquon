@@ -1,0 +1,23 @@
+{
+  "updated_at": "2026-12-22T13:40:00+05:30",
+  "repo": "quanyom-security/khaquon",
+  "visibility": "private",
+  "base_sha": "f94a738",
+  "workspace_tests": 225,
+  "wasm_tests": 4,
+  "redteam_suite": "7/7",
+  "track_a": "done",
+  "track_b": "done",
+  "track_c": "in_progress",
+  "track_d": "pending",
+  "human_gates": [
+    "QYM-040 launch posts",
+    "QYM-041 CISO interviews",
+    "QYM-044 awesome-list PRs",
+    "winget-pkgs draft submission",
+    "Search Console / Bing verification",
+    "GCP/Azure/StartupIndia/Karnataka grants",
+    "Zoho Mail trial renewal (2026-12-31)",
+    "Stripe/Team tier, external pentest, FIPS ML-DSA-65, live Firecracker boot, SOC 2"
+  ]
+}

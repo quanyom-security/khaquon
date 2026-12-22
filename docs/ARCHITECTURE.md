@@ -7,8 +7,8 @@ Khaquon is a local-first, fail-closed security plane for MCP servers, AI agents,
 | Binary | Crate | Role |
 |---|---|---|
 | `khaquon` | `caplane-server` | Loopback control-plane UI + API (`khaquon serve`) |
-| `caplane-proxy` | `caplane-proxy` | MCP stdio and loopback Streamable HTTP enforcement proxy |
-| `caplane-scan` | `caplane-scan` | Offline-first scanner, CycloneDX 1.7 CBOM, skill verifier, receipt verifier |
+| `caplane-proxy` | `caplane-proxy` | MCP stdio and Streamable HTTP enforcement proxy (loopback by default; non-loopback requires `--allow-non-loopback`), A2A delegation verifier, memory-write screening |
+| `caplane-scan` | `caplane-scan` | Offline-first scanner, CycloneDX 1.7 CBOM with PQC mandate summary, `pqc-status`, skill verifier, receipt verifier |
 | `caplane-verify` | `caplane-receipts` | Offline Ed25519 `ReceiptV2` chain verifier |
 | `caplane-bench` | `caplane-bench` | Reproducible in-process and loopback HTTP benchmark |
 
@@ -16,13 +16,13 @@ Supporting library crates: `caplane-core` (canonicalization, typed arg schemas, 
 
 ## Data Flow (Fail-Closed)
 
-1. **Ingress** — an agent/tool call arrives at `caplane-proxy` over stdio JSON-RPC or loopback Streamable HTTP with a `1 MiB` body cap and `64`-level JSON depth guard.
-2. **Identity & session** — PKCE S256, EdDSA JWT, `Host`/`Origin` DNS-rebinding guard, session/rate/budget state.
-3. **Canonicalize & screen** — `caplane-core` strict JSON canonicalizer rejects ambiguous encodings; hidden Unicode (Bidi controls, tag characters, zero-width) is screened before policy evaluation.
+1. **Ingress** — an agent/tool call arrives at `caplane-proxy` over stdio JSON-RPC or Streamable HTTP (loopback `127.0.0.1` by default; other bind addresses require explicit `--allow-non-loopback`) with a `1 MiB` body cap and `64`-level JSON depth guard.
+2. **Identity & session** — PKCE S256, EdDSA JWT, `Host`/`Origin` DNS-rebinding guard (`localhost`/`127.0.0.1` plus explicit validated `--allowed-host` names), session/rate/budget state. A2A delegation calls use `ProxyEngine::handle_delegated_tool_call`: `A2aDelegationVerifier` checks the Ed25519 signature over a `CAPLANE-A2A-V1\0` length-prefixed preimage, trusted caller key registry, TTL `<= 1h`, hop cap `8`, lineage/binding/scope attenuation, and a bounded single-use nonce cache; the call binding checks target agent, session, and canonical args before consuming the nonce.
+3. **Canonicalize & screen** — `caplane-core` strict JSON canonicalizer rejects ambiguous encodings; hidden Unicode (Bidi controls, tag characters, zero-width) is screened before policy evaluation. For persistent memory-write tools (`memory`/`memories`/`remember` name variants), `screen_memory_write` additionally enforces a `64 KiB` cap, injection phrases, and credential markers; rejections are recorded in a bounded secret-free `MemoryQuarantineLedger` (domain-separated SHA-256 fingerprint + reason code only).
 4. **Policy Gate** — typed argument schemas (`PathWithinRoot`, `UrlAllowlist`, `SqlGuard`, `BoundedInt`, `EnumSet`), per-session taint/temporal gate, tool-schema SHA-256 pinning, kill switch, circuit breaker.
 5. **Approvals** — high-risk calls require single-use, `agent_id`-bound, short-TTL step-up approval with canonical args hash and nonce replay protection.
 6. **Egress** — upstream child processes are started with `env_clear()` and an explicit allowlist that always strips secret-looking and injection keys via `SecretlessVault::build_sanitized_command`. Only minimal non-secret host runtime keys (`PATH` on all platforms; `SystemRoot`, `WINDIR`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP` on Windows) are propagated for ordinary child processes.
-7. **Evidence** — Ed25519 hash-chained `ReceiptV2` JSONL (append-only, `0o600` on Unix, `sync_all()`), SIEM/OTel record emission, optional HMAC-signed SSRF-safe webhooks.
+7. **Evidence** — Ed25519 hash-chained `ReceiptV2` JSONL (append-only, `0o600` on Unix, `sync_all()`), SIEM/OTel record emission, optional HMAC-signed SSRF-safe webhooks. `caplane-receipts::pqc` defines the non-downgradeable hybrid signature contract (`MlDsa65`/hybrid fail closed as `STUBBED`).
 
 ## Control Plane (`khaquon serve`)
 
@@ -38,7 +38,13 @@ Supporting library crates: `caplane-core` (canonicalization, typed arg schemas, 
 - Read-only, offline by default (`--online-osv` disabled by default), bounded non-symlink file reads.
 - Outputs terminal, JSON, and SARIF 2.1.0 (`--format sarif`, UTF-8 without BOM via `--output`). SARIF rules carry `KHAQ-*` IDs, default levels, short descriptions, help text, percent-encoded `artifactLocation.uri`, and OWASP properties.
 - Secret redaction is applied across terminal, JSON, and SARIF outputs.
-- CycloneDX 1.7 Agent-CBOM over components detected in repository files; labels are static heuristic observations.
+- CycloneDX 1.7 Agent-CBOM over components detected in repository files; labels are static heuristic observations. An additive `pqcComplianceSummary` maps observations to six policy references (OMB M-26-15, CNSA 2.0, NIST IR 8547, EU, UK NCSC, India CII) labelled `static-heuristic-not-certification` with `legal-applicability: not-assessed`.
+- `pqc-status` reports honest post-quantum readiness (`ed25519` active; `fips_validated: false`; `nist_kats_pinned: false`; `downgrade_permitted: false`).
+
+## Deployment Blueprint (`deploy/enterprise-vpc/`)
+
+- Hardened Kubernetes reference manifests (`Namespace`, fail-closed empty `ConfigMap` policy, `Deployment`, `Service`, default-deny `NetworkPolicy`): restricted Pod Security labels, non-root `uid=10001`, read-only root filesystem, dropped capabilities, `RuntimeDefault` seccomp, no ambient service-account token, explicit `--allow-non-loopback` + Service-DNS `--allowed-host` allowlist, TCP probes, non-optional KMS/HSM secret reference, DNS + same-namespace upstream egress only (link-local metadata never allowed).
+- **Reference only:** syntax-checked locally; not deployed to a live Kubernetes cluster or customer VPC.
 
 ## State & Trust Boundaries
 
@@ -51,4 +57,5 @@ Supporting library crates: `caplane-core` (canonicalization, typed arg schemas, 
 - `SPIFFE`/`mTLS` CA wiring: **STUBBED**.
 - Live Firecracker guest boot: **UNVERIFIED** (config/gates tested only).
 - Independent third-party pentest and SOC 2 Type II: **not performed / planned**, not claimed.
+- Live A2A transport integration, persistent cross-process memory quarantine, and live Enterprise VPC deployment: not implemented/not performed.
 - Compromised host OS/kernel/root attacker, compromised DB roles, and complete DLP/prompt-injection prevention are out of scope.

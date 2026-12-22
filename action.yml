@@ -1,0 +1,142 @@
+name: "Khaquon MCP Security Scan"
+description: "Offline-first fail-closed MCP security scanner, CycloneDX 1.7 CBOM, and SARIF 2.1.0 uploader (caplane-scan)."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Repository or directory path to scan."
+    required: false
+    default: "."
+  format:
+    description: "Output format: sarif, json, or terminal."
+    required: false
+    default: "sarif"
+  fail-on:
+    description: "Minimum severity threshold causing non-zero exit (low|medium|high|critical)."
+    required: false
+    default: "high"
+  exclude-tests-docs:
+    description: "Skip tests/, docs/, localized README.*.md, and test/spec fixtures."
+    required: false
+    default: "true"
+  strict-unicode:
+    description: "Flag all format/variation-selector Unicode as Critical without documentation exemptions."
+    required: false
+    default: "false"
+  output:
+    description: "Output file path written as UTF-8 without BOM."
+    required: false
+    default: "khaquon-scan.sarif"
+  upload-sarif:
+    description: "Upload SARIF 2.1.0 results to GitHub Code Scanning when format is sarif."
+    required: false
+    default: "true"
+  version:
+    description: "Published Khaquon release tag to download and SHA-256 verify."
+    required: false
+    default: "v0.2.1"
+
+outputs:
+  sarif-file:
+    description: "Path to the generated scan output file."
+    value: ${{ steps.scan.outputs.output_file }}
+  exit-code:
+    description: "Exit code returned by caplane-scan."
+    value: ${{ steps.scan.outputs.exit_code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install verified Khaquon release binary
+      id: install
+      shell: bash
+      env:
+        KHAQUON_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$KHAQUON_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+          echo "Invalid version tag: $KHAQUON_VERSION" >&2
+          exit 2
+        fi
+        os="$(uname -s)"
+        arch="$(uname -m)"
+        case "${os}-${arch}" in
+          Linux-x86_64)   asset="khaquon-linux-x86_64" ;;
+          Linux-aarch64)  asset="khaquon-linux-aarch64" ;;
+          Darwin-x86_64)  asset="khaquon-macos-x86_64" ;;
+          Darwin-arm64)   asset="khaquon-macos-aarch64" ;;
+          *)
+            echo "Unsupported runner platform: ${os}-${arch}" >&2
+            exit 2
+            ;;
+        esac
+        base_url="https://github.com/quanyom-security/khaquon/releases/download/${KHAQUON_VERSION}"
+        tmpdir="$(mktemp -d)"
+        archive="${asset}.tar.gz"
+        curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}"
+        curl -fsSL "${base_url}/SHA256SUMS" -o "${tmpdir}/SHA256SUMS.raw"
+        tr -d '\r' < "${tmpdir}/SHA256SUMS.raw" > "${tmpdir}/SHA256SUMS"
+        (
+          cd "$tmpdir"
+          grep -F "  ${archive}" SHA256SUMS > verify.sha256
+          if [ ! -s verify.sha256 ]; then
+            echo "Missing ${archive} entry in SHA256SUMS" >&2
+            exit 2
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum -c verify.sha256
+          else
+            shasum -a 256 -c verify.sha256
+          fi
+          tar -xzf "${archive}"
+        )
+        install -m 0755 "${tmpdir}/${asset}/caplane-scan" "${RUNNER_TEMP}/caplane-scan"
+        rm -rf "$tmpdir"
+        echo "bin=${RUNNER_TEMP}/caplane-scan" >> "$GITHUB_OUTPUT"
+
+    - name: Run caplane-scan
+      id: scan
+      shell: bash
+      env:
+        SCAN_BIN: ${{ steps.install.outputs.bin }}
+        SCAN_PATH: ${{ inputs.path }}
+        SCAN_FORMAT: ${{ inputs.format }}
+        SCAN_FAIL_ON: ${{ inputs.fail-on }}
+        SCAN_EXCLUDE: ${{ inputs.exclude-tests-docs }}
+        SCAN_STRICT_UNI: ${{ inputs.strict-unicode }}
+        SCAN_OUTPUT: ${{ inputs.output }}
+      run: |
+        set -euo pipefail
+        args=("scan" "$SCAN_PATH" "--format" "$SCAN_FORMAT" "--fail-on" "$SCAN_FAIL_ON" "--output" "$SCAN_OUTPUT")
+        if [ "$SCAN_EXCLUDE" = "true" ]; then
+          args+=("--exclude-tests-docs")
+        fi
+        if [ "$SCAN_STRICT_UNI" = "true" ]; then
+          args+=("--strict-unicode")
+        fi
+        set +e
+        "$SCAN_BIN" "${args[@]}"
+        rc=$?
+        set -e
+        echo "exit_code=${rc}" >> "$GITHUB_OUTPUT"
+        echo "output_file=${SCAN_OUTPUT}" >> "$GITHUB_OUTPUT"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: inputs.upload-sarif == 'true' && inputs.format == 'sarif' && always()
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.output_file }}
+        category: khaquon-caplane-scan
+
+    - name: Enforce scan exit threshold
+      shell: bash
+      env:
+        SCAN_EXIT: ${{ steps.scan.outputs.exit_code }}
+      run: |
+        set -euo pipefail
+        if [ "${SCAN_EXIT}" != "0" ]; then
+          echo "caplane-scan exited with status ${SCAN_EXIT}" >&2
+          exit "${SCAN_EXIT}"
+        fi
