@@ -1,11 +1,11 @@
 {
-  "updated_at": "2026-12-22T13:46:00+05:30",
+  "updated_at": "2026-12-23T09:20:00+05:30",
   "repo": "quanyom-security/khaquon",
   "visibility": "private",
-  "repo_commit": "d3e75cd",
+  "repo_commit": "a0e6e18",
   "site_commit": "06841d2",
   "vercel_url": "https://quanyom-f3ftnm0z3-black-cats.vercel.app",
-  "workspace_tests": 225,
+  "workspace_tests": 229,
   "wasm_tests": 4,
   "redteam_suite": "7/7",
   "track_a": "done",
@@ -22,6 +22,7 @@
     "Google Search Console & Bing Webmaster sitemap verification",
     "GCP $350K, Azure $150K, Startup India 80%, Karnataka 75% grant applications",
     "Zoho Mail trial renewal (2026-12-31)",
-    "Stripe/Team tier, external pentest, FIPS ML-DSA-65 + NIST KATs, live Firecracker boot, SOC 2 Type II"
+    "Stripe/Team tier, external pentest, FIPS ML-DSA-65 + NIST KATs, live Firecracker boot, SOC 2 Type II",
+    "Legal/compliance review of CBOM/PQC policy references (confirm primary sources; not legal advice)"
   ]
 }
