@@ -401,7 +401,7 @@ fn build_pqc_summary(components: &[CbomComponent]) -> PqcComplianceSummary {
         classical_only_surfaces: classical_only,
         pqc_assets_observed: pqc_observed,
         mandates,
-        caveat: "Policy references are mapped to static CBOM observations only. This is not legal advice, not an audit, and not evidence of FIPS 140-3 validation or regulatory compliance.".to_string(),
+        caveat: "Policy references are mapped to static CBOM observations only. Policy citations are unverified roadmap references; confirm primary sources. Static matches can include the scanner's own rule tables, comments, and test fixtures in the scanned tree; triage every finding. This is not legal advice, not an audit, and not evidence of FIPS 140-3 validation or regulatory compliance.".to_string(),
     }
 }
 
@@ -575,6 +575,8 @@ mod tests {
         let json = serde_json::to_string(&doc).unwrap();
         assert!(json.contains("pqcComplianceSummary"));
         assert!(!json.to_ascii_lowercase().contains("fips certified"));
+        assert!(doc.pqc_compliance_summary.caveat.contains("unverified"));
+        assert!(doc.pqc_compliance_summary.caveat.contains("triage"));
         let terminal = render_cbom_terminal(&doc);
         assert!(terminal.contains("not a certification"));
     }

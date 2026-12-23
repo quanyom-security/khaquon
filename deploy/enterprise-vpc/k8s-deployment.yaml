@@ -192,10 +192,13 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Only the proxy HTTP port is reachable, and only by cluster pods. Narrow
-    # this to your ingress-controller namespace in production.
+    # Only the proxy HTTP port is reachable, and only from pods in this same
+    # namespace (podSelector without namespaceSelector is namespace-scoped).
+    # To admit callers from a trusted client/ingress namespace, add an explicit
+    # namespaceSelector matching that namespace (e.g. kubernetes.io/metadata.name:
+    # <trusted-client-namespace>); never use an empty namespaceSelector: {} here.
     - from:
-        - namespaceSelector: {}
+        - podSelector: {}
       ports:
         - protocol: TCP
           port: 8585

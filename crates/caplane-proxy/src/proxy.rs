@@ -285,11 +285,11 @@ impl ProxyEngine {
             }
         }
 
-        if let Some(rejection) = memory_rejection {
+        if let Some(ref rejection) = memory_rejection {
             self.controls.record_denial(&env.agent_id, &env.session_id);
             self.memory_quarantine.record(
                 &canonical_args,
-                &rejection,
+                rejection,
                 &env.agent_id,
                 &env.session_id,
                 &env.tool,
@@ -309,7 +309,7 @@ impl ProxyEngine {
                 dur,
             );
             if self.mode == ProxyMode::Enforce {
-                return Err(ProxyError::Forbidden(rejection.detail));
+                return Err(ProxyError::Forbidden(rejection.detail.clone()));
             }
         }
 
@@ -358,7 +358,12 @@ impl ProxyEngine {
                     )?;
                     self.controls.record_allow(&env.agent_id, &env.session_id);
                 } else {
-                    let preview: String = canonical_args.chars().take(200).collect();
+                    let preview_source = if memory_rejection.is_some() {
+                        args_for_receipt.as_str()
+                    } else {
+                        canonical_args.as_str()
+                    };
+                    let preview: String = preview_source.chars().take(200).collect();
                     let server_id = format!("apr-{:016x}", rand::random::<u64>());
                     self.approvals.enqueue(PendingApproval {
                         approval_id: server_id,
@@ -571,6 +576,7 @@ pub fn handle_http_connection(
     let mut header_bytes = 0usize;
     let mut host: Option<String> = None;
     let mut origin: Option<String> = None;
+    let mut content_type: Option<String> = None;
     let mut content_len: Option<usize> = None;
     loop {
         let h_bytes = match read_line_bounded(&mut reader, MAX_HEADER_BYTES) {
@@ -613,6 +619,17 @@ pub fn handle_http_connection(
                     return;
                 }
                 origin = Some(val.to_string());
+            }
+            "content-type" => {
+                if content_type.is_some() {
+                    let _ = write_http(
+                        &mut stream,
+                        400,
+                        r#"{"error":"duplicate Content-Type header"}"#,
+                    );
+                    return;
+                }
+                content_type = Some(val.to_string());
             }
             "transfer-encoding" => {
                 let _ = write_http(
@@ -673,6 +690,15 @@ pub fn handle_http_connection(
         let _ = write_http(&mut stream, 404, r#"{"error":"not found"}"#);
         return;
     }
+    // Reject CORS-simple content types; POST /mcp must be application/json.
+    if !content_type.as_deref().is_some_and(is_json_content_type) {
+        let _ = write_http(
+            &mut stream,
+            415,
+            r#"{"error":"POST /mcp requires Content-Type: application/json"}"#,
+        );
+        return;
+    }
 
     let mut body = vec![0u8; content_len.unwrap_or(0)];
     if reader.read_exact(&mut body).is_err() {
@@ -697,6 +723,13 @@ pub fn handle_http_connection(
     let _ = write_http(&mut stream, 200, &resp_json.to_string());
 }
 
+fn is_json_content_type(ct: &str) -> bool {
+    ct.split(';')
+        .next()
+        .map(str::trim)
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"))
+}
+
 fn write_http(stream: &mut TcpStream, status: u16, json_body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -704,6 +737,7 @@ fn write_http(stream: &mut TcpStream, status: u16, json_body: &str) -> std::io::
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     };

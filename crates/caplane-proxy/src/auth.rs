@@ -188,6 +188,13 @@ pub fn validate_eddsa_jwt(
 }
 
 /// Strict `Host` / `Origin` DNS-rebinding guard (ON by default).
+///
+/// When an `Origin` header is present, it must either match an explicitly
+/// configured exact origin (`scheme://host[:port]`) or be a plain-HTTP
+/// same-origin request: the request in this server is cleartext HTTP, so a
+/// Host-matched origin must use `http` and match the validated `Host` host and
+/// effective port. Ports are never ignored; cross-port localhost origins and
+/// `https` origins (unless explicitly configured) are rejected.
 #[derive(Debug, Clone)]
 pub struct HostOriginGuard {
     pub allowed_hosts: BTreeSet<String>,
@@ -200,9 +207,9 @@ impl Default for HostOriginGuard {
         let mut allowed_hosts = BTreeSet::new();
         allowed_hosts.insert("127.0.0.1".into());
         allowed_hosts.insert("localhost".into());
-        let mut allowed_origins = BTreeSet::new();
-        allowed_origins.insert("http://127.0.0.1".into());
-        allowed_origins.insert("http://localhost".into());
+        // Same-origin requests are matched against the Host header; additional
+        // cross-origin entries must be configured explicitly with scheme+host+port.
+        let allowed_origins = BTreeSet::new();
         Self {
             allowed_hosts,
             allowed_origins,
@@ -217,13 +224,14 @@ impl HostOriginGuard {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ProxyError::Forbidden("missing Host header".into()))?;
-        let host_only = strip_port_strict(host_raw)?;
+        let (host_only, host_port) = strip_port_strict(host_raw)?;
         let host_lc = host_only.to_ascii_lowercase();
         if !self.allowed_hosts.contains(&host_lc) {
             return Err(ProxyError::Forbidden(format!(
                 "Host rejected by DNS-rebinding guard: {host_lc}"
             )));
         }
+        let host_port_eff = host_port.unwrap_or(80);
         match origin_header.map(str::trim).filter(|s| !s.is_empty()) {
             None if self.require_origin => {
                 Err(ProxyError::Forbidden("missing Origin header".into()))
@@ -242,21 +250,77 @@ impl HostOriginGuard {
                         "Origin contains forbidden components".into(),
                     ));
                 }
-                let origin_norm = format!(
-                    "{}://{}",
-                    parsed.scheme().to_ascii_lowercase(),
-                    parsed.host_str().unwrap_or("").to_ascii_lowercase()
-                );
-                if self.allowed_origins.contains(&origin_norm) {
-                    Ok(())
-                } else {
-                    Err(ProxyError::Forbidden(format!(
-                        "Origin rejected by DNS-rebinding guard: {origin_norm}"
-                    )))
+                let scheme = parsed.scheme().to_ascii_lowercase();
+                if scheme != "http" && scheme != "https" {
+                    return Err(ProxyError::Forbidden(
+                        "Origin scheme rejected by DNS-rebinding guard".into(),
+                    ));
                 }
+                let origin_host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+                if origin_host.is_empty() {
+                    return Err(ProxyError::Forbidden("Origin missing host".into()));
+                }
+                let origin_port = parsed.port_or_known_default();
+                let origin_norm = match parsed.port() {
+                    Some(p) => format!("{scheme}://{origin_host}:{p}"),
+                    None => format!("{scheme}://{origin_host}"),
+                };
+                if self.allowed_origins.contains(&origin_norm) {
+                    return Ok(());
+                }
+                // Same-origin only: plain HTTP, and host + effective port must both match.
+                if scheme == "http" && origin_host == host_lc && origin_port == Some(host_port_eff)
+                {
+                    return Ok(());
+                }
+                Err(ProxyError::Forbidden(format!(
+                    "Origin rejected by DNS-rebinding guard: {origin_norm}"
+                )))
             }
         }
     }
+}
+
+/// Parse and normalize an explicitly allowed exact Origin for
+/// `HostOriginGuard::allowed_origins`: `http://` or `https://`, host, optional
+/// port, and nothing else (no userinfo, path, query, or fragment). The returned
+/// lowercase `scheme://host[:port]` matches the guard's normalization (default
+/// ports are omitted by the URL parser).
+pub fn normalize_exact_origin(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ProxyError::BadRequest(
+            "origin must not be empty or contain whitespace/control characters".into(),
+        ));
+    }
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| ProxyError::BadRequest("malformed allowed-origin URL".into()))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !(parsed.path().is_empty() || parsed.path() == "/")
+    {
+        return Err(ProxyError::BadRequest(
+            "allowed-origin must be scheme://host[:port] with no path, query, fragment, or userinfo"
+                .into(),
+        ));
+    }
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(ProxyError::BadRequest(
+            "allowed-origin scheme must be http or https".into(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(ProxyError::BadRequest(
+            "allowed-origin is missing a host".into(),
+        ));
+    };
+    let host = host.to_ascii_lowercase();
+    Ok(match parsed.port() {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 fn parse_strict_port(port: &str) -> Result<u16> {
@@ -275,7 +339,7 @@ fn parse_strict_port(port: &str) -> Result<u16> {
     Ok(p)
 }
 
-fn strip_port_strict(host_hdr: &str) -> Result<&str> {
+fn strip_port_strict(host_hdr: &str) -> Result<(&str, Option<u16>)> {
     if host_hdr.contains('@')
         || host_hdr.contains('/')
         || host_hdr.contains('\\')
@@ -292,11 +356,12 @@ fn strip_port_strict(host_hdr: &str) -> Result<&str> {
         addr.parse::<std::net::Ipv6Addr>()
             .map_err(|_| ProxyError::Forbidden("invalid IPv6 Host literal".into()))?;
         if let Some(port) = tail.strip_prefix(':') {
-            let _ = parse_strict_port(port)?;
+            let p = parse_strict_port(port)?;
+            return Ok((addr, Some(p)));
         } else if !tail.is_empty() {
             return Err(ProxyError::Forbidden("malformed IPv6 Host suffix".into()));
         }
-        return Ok(addr);
+        return Ok((addr, None));
     }
     if host_hdr.matches(':').count() > 1 {
         return Err(ProxyError::Forbidden(
@@ -304,10 +369,10 @@ fn strip_port_strict(host_hdr: &str) -> Result<&str> {
         ));
     }
     if let Some((h, port)) = host_hdr.rsplit_once(':') {
-        let _ = parse_strict_port(port)?;
-        Ok(h)
+        let p = parse_strict_port(port)?;
+        Ok((h, Some(p)))
     } else {
-        Ok(host_hdr)
+        Ok((host_hdr, None))
     }
 }
 

@@ -2,6 +2,7 @@
 
 use caplane_core::{Gate, Policy, ToolEffect};
 use caplane_proxy::adapters::{ProxyError, Result};
+use caplane_proxy::auth::normalize_exact_origin;
 use caplane_proxy::proxy::{
     bind_loopback_http, handle_http_connection, run_stdio_loop, McpUpstream, ProxyEngine,
     ProxyMode, MAX_BODY_BYTES,
@@ -24,7 +25,7 @@ fn usage() -> &'static str {
 \n\
 Usage:\n\
   caplane-proxy --stdio [--policy <path>] [--receipt-log <path>] [--mode shadow|enforce|lockdown] -- <upstream_cmd> [args...]\n\
-  caplane-proxy --http-listen 127.0.0.1:<port> --upstream <http_url> [--policy <path>] [--receipt-log <path>] [--mode shadow|enforce|lockdown] [--allow-non-loopback] [--allowed-host <hostname>]...\n\
+  caplane-proxy --http-listen 127.0.0.1:<port> --upstream <http_url> [--policy <path>] [--receipt-log <path>] [--mode shadow|enforce|lockdown] [--allow-non-loopback] [--allowed-host <hostname>]... [--allowed-origin <scheme://host[:port]>]...\n\
 \n\
 Options:\n\
   --policy <path>        JSON policy file (version=1, allowed_tools, tool_effects, tool_pins, denied_arg_strings)\n\
@@ -33,11 +34,15 @@ Options:\n\
   --signing-key-hex <64> Optional 32-byte Ed25519 seed hex (or env KHAQUON_SIGNING_KEY_HEX)\n\
   --allow-non-loopback   Explicitly permit binding outside 127.0.0.1 / [::1]\n\
   --allowed-host <host>  Repeatable. Add a bare hostname (e.g. Kubernetes Service DNS) to the\n\
-                         Host/Origin DNS-rebinding allowlist; localhost/127.0.0.1 stay allowed\n\
+                         Host allowlist; localhost/127.0.0.1 stay allowed. Origins must still be\n\
+                         plain-HTTP same-origin with Host (including port) or an explicit --allowed-origin.\n\
+  --allowed-origin <o>   Repeatable. Add an exact origin (scheme://host[:port], e.g.\n\
+                         https://proxy.example.com) for browser Origin headers; no path/query/userinfo.\n\
   --help, -h             Show this help\n"
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyFile {
     #[serde(default = "default_version")]
     version: u32,
@@ -78,18 +83,21 @@ fn parse_tool_effect(s: &str) -> std::result::Result<ToolEffect, String> {
     }
 }
 
-/// Validate a bare DNS hostname for the Host/Origin allowlist (no scheme, port, or wildcard).
+/// Validate a bare DNS hostname for the Host allowlist (no scheme, port, wildcard,
+/// or any leading/trailing/internal whitespace; whitespace is rejected, never trimmed).
 fn parse_allowed_host(raw: &str) -> std::result::Result<String, String> {
-    let host = raw.trim().to_ascii_lowercase();
-    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+    if raw.is_empty() || raw.len() > 253 || !raw.is_ascii() {
         return Err("allowed-host must be a non-empty ASCII hostname".into());
     }
+    if raw.chars().any(char::is_whitespace) {
+        return Err("allowed-host must not contain whitespace".into());
+    }
+    let host = raw.to_ascii_lowercase();
     if host.contains("://")
         || host.contains('/')
         || host.contains(':')
         || host.contains('@')
         || host.contains('*')
-        || host.chars().any(char::is_whitespace)
     {
         return Err(
             "allowed-host must be a bare hostname (no scheme, port, wildcard, or whitespace)"
@@ -117,6 +125,12 @@ fn load_policy(path: &PathBuf) -> std::result::Result<(Policy, BTreeMap<String, 
         return Err("policy file exceeds 1 MiB".into());
     }
     let pf: PolicyFile = serde_json::from_str(&raw).map_err(|e| format!("parse policy: {e}"))?;
+    if pf.version != 1 {
+        return Err(format!(
+            "unsupported policy version {} (expected 1)",
+            pf.version
+        ));
+    }
     let mut effects = BTreeMap::new();
     for (tool, eff) in pf.tool_effects {
         effects.insert(tool, parse_tool_effect(&eff)?);
@@ -340,6 +354,7 @@ fn main() {
     let mut signing_key_hex: Option<String> = None;
     let mut allow_non_loopback = false;
     let mut allowed_hosts: Vec<String> = Vec::new();
+    let mut allowed_origins: Vec<String> = Vec::new();
     let mut cmd_after_sep: Vec<String> = Vec::new();
 
     let mut i = 0usize;
@@ -366,6 +381,20 @@ fn main() {
                     Ok(host) => allowed_hosts.push(host),
                     Err(e) => {
                         eprintln!("invalid --allowed-host '{v}': {e}");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--allowed-origin" => {
+                let Some(v) = raw_args.get(i + 1) else {
+                    eprintln!("missing value for --allowed-origin");
+                    std::process::exit(2);
+                };
+                match normalize_exact_origin(v) {
+                    Ok(origin) => allowed_origins.push(origin),
+                    Err(e) => {
+                        eprintln!("invalid --allowed-origin '{v}': {e}");
                         std::process::exit(2);
                     }
                 }
@@ -469,15 +498,16 @@ fn main() {
         engine.pins.insert_hash(&tool, sha_hex);
     }
     for host in &allowed_hosts {
+        // Hosts are allowed by name; browser Origin headers still must be
+        // same-origin with the request Host (including port) or an explicitly
+        // configured exact origin. Never add bare scheme+host origins here.
         engine.host_origin_guard.allowed_hosts.insert(host.clone());
+    }
+    for origin in &allowed_origins {
         engine
             .host_origin_guard
             .allowed_origins
-            .insert(format!("http://{host}"));
-        engine
-            .host_origin_guard
-            .allowed_origins
-            .insert(format!("https://{host}"));
+            .insert(origin.clone());
     }
 
     eprintln!(
@@ -568,8 +598,42 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{load_policy, parse_allowed_host};
+    use caplane_proxy::auth::normalize_exact_origin;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn allowed_origin_requires_exact_scheme_host_port_without_extras() {
+        assert_eq!(
+            normalize_exact_origin("HTTPS://Proxy.Example.COM").unwrap(),
+            "https://proxy.example.com"
+        );
+        assert_eq!(
+            normalize_exact_origin("https://proxy.example.com:443").unwrap(),
+            "https://proxy.example.com"
+        );
+        assert_eq!(
+            normalize_exact_origin("http://localhost:3000").unwrap(),
+            "http://localhost:3000"
+        );
+        for bad in [
+            "",
+            "localhost:3000",
+            "ftp://proxy.example.com",
+            "https://user@proxy.example.com",
+            "https://proxy.example.com/path",
+            "https://proxy.example.com/?q=1",
+            "https://proxy.example.com/#frag",
+            "https://proxy.example.com evil",
+            "https://proxy.example.com\r\nX-Injected: 1",
+            "https://",
+        ] {
+            assert!(
+                normalize_exact_origin(bad).is_err(),
+                "must reject allowed-origin {bad:?}"
+            );
+        }
+    }
 
     fn write_temp_policy(name: &str, body: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -607,6 +671,28 @@ mod tests {
     }
 
     #[test]
+    fn load_policy_rejects_unknown_fields_and_unsupported_versions() {
+        let unknown = write_temp_policy(
+            "unknown_field",
+            r#"{"version":1,"allowed_tools":["read_file"],"egress_allowlist_typo":["https://evil.example.com"],"future_control":true}"#,
+        );
+        let err = load_policy(&unknown).expect_err("unknown fields must fail closed");
+        let _ = std::fs::remove_file(&unknown);
+        assert!(err.contains("unknown field"), "unexpected error: {err}");
+
+        let version = write_temp_policy(
+            "version_2",
+            r#"{"version":2,"allowed_tools":["read_file"]}"#,
+        );
+        let err = load_policy(&version).expect_err("unsupported version must fail closed");
+        let _ = std::fs::remove_file(&version);
+        assert!(
+            err.contains("unsupported policy version 2"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn allowed_host_accepts_service_dns_and_rejects_injection_forms() {
         assert_eq!(
             parse_allowed_host("Khaquon-Proxy.Khaquon-VPC.svc.cluster.local").unwrap(),
@@ -624,6 +710,11 @@ mod tests {
             "bad-.example.com",
             "bad host",
             "bad_host.example.com",
+            " example.com",
+            "example.com ",
+            "example.com\n",
+            "\texample.com",
+            "example.com\r\nX-Injected: 1",
         ] {
             assert!(parse_allowed_host(bad).is_err(), "must reject {bad:?}");
         }

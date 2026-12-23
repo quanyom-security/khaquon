@@ -7,7 +7,7 @@
 
 use crate::v2::SignatureAlg;
 use crate::{validate_hex_lower, Keypair, ReceiptError, Result};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -136,7 +136,7 @@ fn verify_ed25519_part(
         .as_slice()
         .try_into()
         .map_err(|_| ReceiptError::Crypto("bad sig len".into()))?;
-    vk.verify(
+    vk.verify_strict(
         &hybrid_preimage(&env.payload_sha256),
         &Signature::from_bytes(&sig_arr),
     )
