@@ -434,6 +434,60 @@ pub fn verify_chain_with_checkpoint_v2(
     Ok(())
 }
 
+/// Result for one session of a receipt log.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionVerdict {
+    pub session_id: String,
+    pub receipts: usize,
+    /// False when no checkpoint was supplied: a truncated tail is undetectable.
+    pub tail_checked: bool,
+}
+
+/// Verify a JSONL receipt log. Receipts are grouped by `session_id` preserving
+/// file order and each chain is verified from `GENESIS`. Any failure is `Err`,
+/// including a checkpoint whose session is missing from the log.
+pub fn verify_log_v2(
+    raw: &str,
+    pubkey_hex: &str,
+    checkpoints: &std::collections::BTreeMap<String, ChainCheckpoint>,
+) -> Result<Vec<SessionVerdict>> {
+    let mut order: Vec<String> = Vec::new();
+    let mut sessions: std::collections::BTreeMap<String, Vec<ReceiptV2>> = Default::default();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let r = parse_receipt_v2_json(line)?;
+        let chain = sessions.entry(r.session_id.clone()).or_default();
+        if chain.is_empty() {
+            order.push(r.session_id.clone());
+        }
+        chain.push(r);
+    }
+    if order.is_empty() {
+        return Err(ReceiptError::Verify("empty v2 receipt log".into()));
+    }
+    if checkpoints.keys().any(|k| !sessions.contains_key(k)) {
+        return Err(ReceiptError::Verify(
+            "checkpointed session missing from log".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(order.len());
+    for session_id in order {
+        let chain = sessions.remove(&session_id).unwrap_or_default();
+        let checkpoint = checkpoints.get(&session_id);
+        match checkpoint {
+            Some(cp) => {
+                verify_chain_with_checkpoint_v2(&chain, pubkey_hex, "GENESIS", &session_id, cp)?
+            }
+            None => verify_chain_v2(&chain, pubkey_hex, "GENESIS", &session_id)?,
+        }
+        out.push(SessionVerdict {
+            receipts: chain.len(),
+            tail_checked: checkpoint.is_some(),
+            session_id,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

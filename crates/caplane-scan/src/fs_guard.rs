@@ -114,6 +114,40 @@ pub fn check_json_depth_bounded(input: &str, max_depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// Write UTF-8 without BOM, newline terminated, refusing symlinks and directories.
+/// `None` prints to stdout.
+pub fn write_output_utf8(output_path: Option<&str>, content: &str) -> Result<()> {
+    match output_path {
+        None => {
+            if content.ends_with('\n') {
+                print!("{content}");
+            } else {
+                println!("{content}");
+            }
+            Ok(())
+        }
+        Some(p) => {
+            if p.is_empty() {
+                return Err(ScanError::Usage("--output path cannot be empty".into()));
+            }
+            let path = Path::new(p);
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    return Err(ScanError::PathRejected(
+                        "--output refuses symlinks or directories".into(),
+                    ));
+                }
+            }
+            let mut normalized = content.to_string();
+            if !normalized.ends_with('\n') {
+                normalized.push('\n');
+            }
+            std::fs::write(path, normalized.as_bytes())
+                .map_err(|e| ScanError::Io(format!("write {p}: {e}")))
+        }
+    }
+}
+
 /// Canonicalize root path and collect non-symlink regular files bounded by `max_files`.
 /// Skips symlinks and verifies every candidate resolves within `canon_root`.
 pub fn collect_files(

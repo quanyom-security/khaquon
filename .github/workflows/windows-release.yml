@@ -1,0 +1,72 @@
+name: Windows desktop installer
+
+# Builds unsigned installers and keeps them as workflow artifacts. It never publishes a release:
+# sign the files and attach them to a release by hand.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "apps/khaquon-desktop/**"
+      - "crates/khaquon-desktop-core/**"
+      - ".github/workflows/windows-release.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Install the UI's locked dependencies
+        working-directory: apps/khaquon-desktop
+        run: npm ci
+
+      - name: Check the desktop core and app
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm --prefix apps/khaquon-desktop run build
+          cargo test --locked -p khaquon-desktop-core
+          cargo fmt --manifest-path apps/khaquon-desktop/src-tauri/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path apps/khaquon-desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build the MSI and NSIS installers
+        working-directory: apps/khaquon-desktop
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo install tauri-cli --version 2.13.1 --locked
+          cargo tauri build --target x86_64-pc-windows-msvc
+
+      - name: Collect the installers and write LF checksums
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $bundle = "apps/khaquon-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+          Copy-Item "$bundle/msi/*.msi", "$bundle/nsis/*.exe" dist
+          $files = Get-ChildItem dist -File | Sort-Object Name
+          if ($files.Count -ne 2) { throw "Expected one MSI and one NSIS installer, found $($files.Count) files" }
+          $lines = $files | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS", ($lines -join "`n") + "`n")
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: khaquon-desktop-windows-x86_64-unsigned
+          path: dist/
+          if-no-files-found: error

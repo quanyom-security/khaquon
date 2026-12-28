@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-kill-proxy"
+description = "Enables the kill_proxy command without any pre-configured scope."
+commands.allow = ["kill_proxy"]
+
+[[permission]]
+identifier = "deny-kill-proxy"
+description = "Denies the kill_proxy command without any pre-configured scope."
+commands.deny = ["kill_proxy"]

@@ -1,0 +1,10 @@
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.4, AVX-512 backend: that code is compiled only by nightly rustc.
+    # Releases use stable. Same exception as the root workspace; remove it at the same time.
+    "RUSTSEC-2026-0620",
+    # zbus < 6.9.0, D-Bus denial of service: in Cargo.lock only through the Linux build of
+    # tauri-plugin-single-instance. `cargo tree --target x86_64-pc-windows-msvc -i zbus` is
+    # empty and this app ships for Windows only. Remove when the plugin updates.
+    "RUSTSEC-2026-0724",
+]

@@ -176,6 +176,8 @@ impl SecretlessVault {
         args: &[String],
         env_allowlist: &[&str],
     ) -> Command {
+        #[cfg(windows)]
+        let program = resolve_windows_program(program, std::env::var_os("PATH"));
         let mut cmd = Command::new(program);
         cmd.args(args);
         cmd.env_clear();
@@ -194,5 +196,54 @@ impl SecretlessVault {
             }
         }
         cmd
+    }
+}
+
+/// Resolve a bare name such as `npx` to `npx.exe`, `npx.cmd` or `npx.bat` on `PATH`.
+/// Windows appends only `.exe` by itself. The file is started directly, never through a
+/// `cmd /C` string: std escapes batch-file arguments and refuses those it cannot escape.
+/// Relative `PATH` entries are skipped, so the working directory cannot supply the program.
+#[cfg(windows)]
+fn resolve_windows_program(program: &str, path: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let bare = !program.is_empty() && !program.contains(['/', '\\', ':', '.']);
+    path.filter(|_| bare)
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .flat_map(|dir| {
+                    ["exe", "cmd", "bat"].map(|ext| dir.join(format!("{program}.{ext}")))
+                })
+                .find(|candidate| candidate.is_file())
+        })
+        .map_or_else(|| program.into(), Into::into)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn bare_names_resolve_to_shims_and_arguments_are_not_interpreted() {
+        let dir = std::env::temp_dir().join(format!("khaquon-shim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("khqshim.cmd");
+        std::fs::write(&shim, "@echo off\r\necho [%*]\r\n").unwrap();
+        let path = std::env::join_paths([std::path::Path::new("."), &dir]).unwrap();
+
+        let resolved = resolve_windows_program("khqshim", Some(path.clone()));
+        assert_eq!(resolved, shim.as_os_str());
+        for unchanged in ["missing", "khqshim.cmd", ".\\khqshim", "C:khqshim", ""] {
+            let got = resolve_windows_program(unchanged, Some(path.clone()));
+            assert_eq!(got, unchanged, "{unchanged:?}");
+        }
+
+        let marker = dir.join("injected");
+        let arg = format!("a&echo x>{}", marker.display());
+        let out = SecretlessVault::build_sanitized_command(&shim.to_string_lossy(), &[arg], &[])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("a&echo x>"));
+        assert!(!marker.exists(), "argument was run as a command");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

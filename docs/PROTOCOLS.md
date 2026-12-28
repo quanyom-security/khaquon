@@ -20,7 +20,8 @@ Two transports are supported:
 ### MCP Protocol Version
 
 - Targeted protocol revision: `2026-07-28` (stateless MCP stdio + Streamable HTTP surface implemented in this workspace).
-- Methods exercised by integration tests include `initialize`, `tools/list`, and `tools/call`.
+- Methods implemented: `initialize` and `tools/call`. Any other method, including `tools/list`, returns `-32601 method not found`.
+- `tools/call` params must use the Khaquon envelope (`agent_id`, `session_id`, `tool`, `schema_json`, `args_json`), not the standard MCP `{name, arguments}` shape. A client or adapter has to send that envelope: unmodified MCP clients cannot use the proxy as a drop-in yet.
 - **Non-guarantee:** this is a local implementation, not a claim of conformance certification against any external MCP conformance suite.
 
 ### Tool Pinning & Approvals

@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "limits": {
+    "communitySharedPolicyPacks": 3,
+    "communityAuditedCallsPerMonth": 100000,
+    "sarifRetentionDays": 90
+  },
+  "tiers": [
+    {
+      "id": "community",
+      "name": "Community OSS",
+      "statusLabel": "SHIPPED · APACHE-2.0",
+      "annual": "$0 forever",
+      "monthly": "$0 forever",
+      "trigger": "Free and fully offline. A cancelled or expired subscription never degrades it.",
+      "highlights": [
+        "Full local CLI and Rust engine",
+        "Windows Desktop/Tray app (source build; signed installer not yet released)",
+        "Up to 3 shared policy packs locally",
+        "caplane-scan + CycloneDX 1.7 CBOM export",
+        "Offline Ed25519 ReceiptV2 verification (rc=2 on tamper)",
+        "Local caplane-proxy (<2 ms p95) and 7/7 local red-team suite",
+        "Zero-upload grader and QYM-042 benchmark dataset (CC BY 4.0)"
+      ]
+    },
+    {
+      "id": "team",
+      "name": "Team PLG SaaS",
+      "statusLabel": "BETA WAITLIST · PLANNED",
+      "annual": "$159–$319 / mo",
+      "monthly": "$199–$399 / mo",
+      "trigger": "Needed at >3 shared policy packs or >100,000 audited calls/mo",
+      "highlights": [
+        "Central policy distribution and Windows Tray SHA-256 drift alerts",
+        "CI SARIF dashboards and pull-request history",
+        "Managed SecretlessVault connector templates (zero secret values)",
+        "90-day ReceiptV2 vault and RBAC",
+        "Live billing / MoR checkout not yet enabled"
+      ]
+    },
+    {
+      "id": "team_pro",
+      "name": "Red-Team + RAG Pro Add-On",
+      "statusLabel": "PLANNED ADD-ON",
+      "annual": "+$119–$239 / mo",
+      "monthly": "+$149–$299 / mo",
+      "trigger": "Requires a Team PLG workspace",
+      "highlights": [
+        "Continuous Khaquon Strike v1 CI (25+ deterministic scenarios)",
+        "Retrieval chunk taint-tagging and provenance (Khaquon RAG Shield)",
+        "Scheduled prompt-mutation and confused-deputy suites",
+        "Roadmap target: not live in v0.2.1"
+      ]
+    },
+    {
+      "id": "enterprise_vpc",
+      "name": "Enterprise VPC",
+      "statusLabel": "CUSTOM · VPC ROADMAP",
+      "annual": "$18K–$54K ACV",
+      "monthly": "$18K–$54K ACV",
+      "trigger": "Self-hosted Kubernetes/VPC deployment",
+      "highlights": [
+        "Founder-led architecture and deployment review",
+        "Audit Bridge ($2.5K–$7.5K) 100% creditable to first-year VPC",
+        "Planned: Okta/Entra SSO, SIEM ingestion, SOC 2 Type II",
+        "Stubbed: SPIFFE/mTLS CA and FIPS 204 ML-DSA-65; unverified: Firecracker KVM guest boot"
+      ]
+    }
+  ]
+}

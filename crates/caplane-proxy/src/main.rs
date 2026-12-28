@@ -1,24 +1,24 @@
 #![forbid(unsafe_code)]
 
-use caplane_core::{Gate, Policy, ToolEffect};
+use caplane_core::{Gate, Policy};
 use caplane_proxy::adapters::{ProxyError, Result};
 use caplane_proxy::auth::normalize_exact_origin;
+use caplane_proxy::http_upstream::HttpUpstream;
 use caplane_proxy::proxy::{
-    bind_loopback_http, handle_http_connection, run_stdio_loop, McpUpstream, ProxyEngine,
-    ProxyMode, MAX_BODY_BYTES,
+    bind_loopback_http, run_stdio_loop, McpUpstream, ProxyEngine, ProxyMode, MAX_BODY_BYTES,
 };
+use caplane_proxy::server::{serve, ServerHooks};
 use caplane_proxy::telemetry::ReceiptLedger;
 use caplane_proxy::vault::SecretlessVault;
 use caplane_receipts::Keypair;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn usage() -> &'static str {
     "Khaquon Standalone MCP Security Proxy (`caplane-proxy`)\n\
@@ -39,48 +39,6 @@ Options:\n\
   --allowed-origin <o>   Repeatable. Add an exact origin (scheme://host[:port], e.g.\n\
                          https://proxy.example.com) for browser Origin headers; no path/query/userinfo.\n\
   --help, -h             Show this help\n"
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PolicyFile {
-    #[serde(default = "default_version")]
-    version: u32,
-    #[serde(default)]
-    allowed_tools: Vec<String>,
-    #[serde(default)]
-    denied_arg_strings: Vec<String>,
-    #[serde(default = "default_true")]
-    deny_path_traversal_and_absolute: bool,
-    #[serde(default)]
-    tool_effects: BTreeMap<String, String>,
-    #[serde(default = "default_true")]
-    taint_unknown_sources: bool,
-    #[serde(default)]
-    roots: BTreeMap<String, String>,
-    #[serde(default)]
-    tool_pins: BTreeMap<String, String>,
-    #[serde(default)]
-    egress_allowlist: Vec<String>,
-}
-
-fn default_version() -> u32 {
-    1
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn parse_tool_effect(s: &str) -> std::result::Result<ToolEffect, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "readtrusted" | "read_trusted" => Ok(ToolEffect::ReadTrusted),
-        "readuntrusted" | "read_untrusted" => Ok(ToolEffect::ReadUntrusted),
-        "mutating" => Ok(ToolEffect::Mutating),
-        "bulkread" | "bulk_read" => Ok(ToolEffect::BulkRead),
-        "egress" => Ok(ToolEffect::Egress),
-        other => Err(format!("unknown tool_effect: {other}")),
-    }
 }
 
 /// Validate a bare DNS hostname for the Host allowlist (no scheme, port, wildcard,
@@ -119,39 +77,8 @@ fn parse_allowed_host(raw: &str) -> std::result::Result<String, String> {
     Ok(host)
 }
 
-fn load_policy(path: &PathBuf) -> std::result::Result<(Policy, BTreeMap<String, String>), String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read policy: {e}"))?;
-    if raw.len() > MAX_BODY_BYTES {
-        return Err("policy file exceeds 1 MiB".into());
-    }
-    let pf: PolicyFile = serde_json::from_str(&raw).map_err(|e| format!("parse policy: {e}"))?;
-    if pf.version != 1 {
-        return Err(format!(
-            "unsupported policy version {} (expected 1)",
-            pf.version
-        ));
-    }
-    let mut effects = BTreeMap::new();
-    for (tool, eff) in pf.tool_effects {
-        effects.insert(tool, parse_tool_effect(&eff)?);
-    }
-    let policy = Policy {
-        version: pf.version,
-        allowed_tools: pf.allowed_tools,
-        denied_arg_strings: pf.denied_arg_strings,
-        deny_path_traversal_and_absolute: pf.deny_path_traversal_and_absolute,
-        tool_arg_schemas: BTreeMap::new(),
-        tool_effects: effects,
-        taint_unknown_sources: pf.taint_unknown_sources,
-        roots: pf.roots,
-    };
-    if !pf.egress_allowlist.is_empty() {
-        return Err(
-            "policy field 'egress_allowlist' is not yet enforced by standalone caplane-proxy; refusing to start fail-closed (remove it or enforce egress in your network/proxy policy)"
-                .into(),
-        );
-    }
-    Ok((policy, pf.tool_pins))
+fn load_policy(path: &Path) -> std::result::Result<(Policy, BTreeMap<String, String>), String> {
+    caplane_proxy::policy_file::load_policy(path).map(|loaded| (loaded.policy, loaded.tool_pins))
 }
 
 fn now_unix_ms() -> u64 {
@@ -172,7 +99,7 @@ struct SubprocessStdioUpstream {
 fn format_spawn_error(prog: &str, err: &std::io::Error) -> String {
     match err.kind() {
         std::io::ErrorKind::NotFound => format!(
-            "spawn upstream '{prog}': executable not found; install it, pass an absolute path, or ensure it is on PATH (on Windows use the full path or a .exe/.cmd wrapper): {err}"
+            "spawn upstream '{prog}': executable not found; install it, pass an absolute path, or ensure it is on PATH (on Windows, use the full path or a bare name for a .exe, .cmd or .bat on PATH): {err}"
         ),
         std::io::ErrorKind::PermissionDenied => format!(
             "spawn upstream '{prog}': permission denied; check execute permissions and policy: {err}"
@@ -234,91 +161,6 @@ impl McpUpstream for SubprocessStdioUpstream {
             .map_err(|_| ProxyError::Internal("invalid utf-8 from upstream".into()))?;
         serde_json::from_str(s.trim())
             .map_err(|e| ProxyError::Internal(format!("invalid upstream json: {e}")))
-    }
-}
-
-/// Bounded HTTP/1.1 upstream forwarding client (`http://host:port/path`).
-struct HttpUpstream {
-    host_header: String,
-    connect_addr: String,
-    path: String,
-}
-
-impl HttpUpstream {
-    fn parse(raw_url: &str) -> std::result::Result<Self, String> {
-        let u = url::Url::parse(raw_url).map_err(|e| format!("invalid upstream url: {e}"))?;
-        if u.scheme() != "http" {
-            return Err(
-                "only http:// upstream URLs are supported directly (terminate TLS via sidecar)"
-                    .into(),
-            );
-        }
-        let host = u.host_str().ok_or("upstream url missing host")?;
-        let port = u.port().unwrap_or(80);
-        let connect_addr = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let host_header = if u.port().is_some() {
-            format!("{host}:{port}")
-        } else {
-            host.to_string()
-        };
-        let path = if u.path().is_empty() {
-            "/".to_string()
-        } else {
-            u.path().to_string()
-        };
-        Ok(Self {
-            host_header,
-            connect_addr,
-            path,
-        })
-    }
-}
-
-impl McpUpstream for HttpUpstream {
-    fn call_tool(&self, tool: &str, canonical_args_json: &str) -> Result<Value> {
-        let args_val: Value = serde_json::from_str(canonical_args_json).unwrap_or(Value::Null);
-        let body = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": tool, "arguments": args_val }
-        }))
-        .map_err(|e| ProxyError::Internal(e.to_string()))?;
-
-        let mut stream = TcpStream::connect(&self.connect_addr)
-            .map_err(|e| ProxyError::Internal(format!("connect upstream: {e}")))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        let req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            self.path,
-            self.host_header,
-            body.len(),
-            body
-        );
-        stream
-            .write_all(req.as_bytes())
-            .and_then(|_| stream.flush())
-            .map_err(|e| ProxyError::Internal(format!("send upstream: {e}")))?;
-
-        let mut resp = Vec::new();
-        stream
-            .take((MAX_BODY_BYTES + 16_384) as u64)
-            .read_to_end(&mut resp)
-            .map_err(|e| ProxyError::Internal(format!("read upstream: {e}")))?;
-        let text = std::str::from_utf8(&resp)
-            .map_err(|_| ProxyError::Internal("invalid utf-8 from upstream".into()))?;
-        let Some((_hdrs, resp_body)) = text.split_once("\r\n\r\n") else {
-            return Err(ProxyError::Internal(
-                "malformed upstream http response".into(),
-            ));
-        };
-        serde_json::from_str(resp_body.trim())
-            .map_err(|e| ProxyError::Internal(format!("upstream json error: {e}")))
     }
 }
 
@@ -576,22 +418,15 @@ fn main() {
     };
     eprintln!("caplane-proxy HTTP listening on http://{listen_addr} -> {up_url}");
     let shared_eng = Arc::new(Mutex::new(engine));
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    const MAX_CONNS: usize = 32;
-    for stream in listener.incoming().flatten() {
-        let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if cur >= MAX_CONNS {
-            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            drop(stream);
-            continue;
+    let hooks = ServerHooks {
+        after_request: Arc::new(|_| {}),
+    };
+    match serve(listener, shared_eng, upstream, hooks) {
+        Ok(mut handle) => handle.wait(),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
         }
-        let e = Arc::clone(&shared_eng);
-        let u = Arc::clone(&upstream);
-        let a = Arc::clone(&active);
-        std::thread::spawn(move || {
-            handle_http_connection(stream, &e, &u);
-            a.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        });
     }
 }
 

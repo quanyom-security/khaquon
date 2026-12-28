@@ -67,6 +67,14 @@ impl Gate {
         self.kill.deactivate(scope);
     }
 
+    /// True if an active kill-switch scope covers this call.
+    ///
+    /// A kill is not an ordinary policy deny: enforcement points must block it
+    /// in every mode, including observe-only ones.
+    pub fn is_killed(&self, agent: &str, tool: &str, session: &str) -> bool {
+        self.kill.is_blocked(agent, tool, session)
+    }
+
     pub fn clear_taint_after_approval(&mut self, session: &str) {
         if let Some(taint) = self.taints.get_mut(session) {
             taint.clear_after_approval();
@@ -74,7 +82,7 @@ impl Gate {
     }
 
     pub fn evaluate(&self, agent: &str, session: &str, req: &RequestContext) -> Result<Decision> {
-        if self.kill.is_blocked(agent, &req.tool, session) {
+        if self.is_killed(agent, &req.tool, session) {
             return Ok(Decision::deny("kill switch active"));
         }
         let snapshot = self.policy.current();

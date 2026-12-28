@@ -1,0 +1,4 @@
+# Files checked by hash or run by a shell keep LF on Windows checkouts.
+crates/khaquon-desktop-core/pricing-contract.json text eol=lf
+SHA256SUMS text eol=lf
+*.sh text eol=lf

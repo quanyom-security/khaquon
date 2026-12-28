@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-vpc-url"
+description = "Enables the save_vpc_url command without any pre-configured scope."
+commands.allow = ["save_vpc_url"]
+
+[[permission]]
+identifier = "deny-save-vpc-url"
+description = "Denies the save_vpc_url command without any pre-configured scope."
+commands.deny = ["save_vpc_url"]

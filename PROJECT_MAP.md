@@ -8,12 +8,13 @@
 | `caplane-core` | Strict JSON canonicalizer, typed schemas (`PathWithinRoot`, `UrlAllowlist`, `SqlGuard`, `BoundedInt`, `EnumSet`), hidden-Unicode hygiene, per-session taint/temporal `Gate`, `KillSwitch` | Core library |
 | `caplane-receipts` / `caplane-verify` | Ed25519 hash-chained V1/V2 receipts, checkpoints, trust bundles, Merkle `total_leaves` binding, `pqc` hybrid contract (`ML-DSA-65` fail-closed stub) | Core library |
 | `caplane-proxy` | Stateless `2026-07-28` MCP proxy (`--stdio`, `--http-listen`), OAuth 2.1/PKCE, secretless vault, tool SHA-256 pinning, A2A signed delegation + scope/lineage chain, memory-write screen + quarantine ledger, SSRF webhooks | Alpha / local runtime |
+| `khaquon-desktop-core` + `apps/khaquon-desktop` | Tauri 2 Windows desktop app (audit, live proxy, red-team lab, receipts and evidence), tray, DPAPI-backed secrets. The app has its own Cargo workspace | Alpha / unsigned installers, not released |
 | `caplane-sandbox` | Fail-closed `SandboxBackend` (`enforce_min_isolation`), Wasmtime (`wasm`), Firecracker/KVM (`kvm` — live guest boot `UNVERIFIED`) | Alpha (`wasm` feature / `kvm` unverified guest) |
 | `caplane-policy-gen` | Least-privilege typed policy diff generator from signed shadow `ReceiptV2` JSONL | Alpha |
 | `caplane-server` (`khaquon serve`) | Loopback UI/API: strict CSP, RBAC, hashed `khq_` keys, `HttpOnly; SameSite=Strict` cookies, CSRF, Host/Origin guard | Alpha |
 | `caplane-bench` | Reproducible local in-process & HTTP loopback benchmark | Measurement utility |
 
-## 2. Web Surface (`C:\dev\quanyom-site-update`, `https://quanyom.com`, Vercel `black-cats/quanyom`)
+## 2. Web Surface (`C:\dev\quanyom-ui`, `https://quanyom.com`, Vercel `black-cats/quanyom`)
 
 - `/` — Landing, 4-surface CSS switcher, verify-first installers (`/install.sh`, `/install.ps1`), PLG pricing/VPC summary, 6-gate roadmap
 - `/dashboard` — Zero-network cosmic enforcement chamber (simulated preview + local `FileReader` `ReceiptV2`/`scan.json` viewer + 1-byte SHA-256 tamper lab; `script-src 'self'`)

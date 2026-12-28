@@ -1,0 +1,77 @@
+{
+    "permissions":  {
+                        "allow":  [
+                                      "Read",
+                                      "Glob",
+                                      "Grep",
+                                      "Bash(cargo fmt*)",
+                                      "Bash(cargo clippy*)",
+                                      "Bash(cargo test*)",
+                                      "Bash(cargo check*)",
+                                      "Bash(cargo build*)",
+                                      "Bash(cargo audit*)",
+                                      "Bash(npm run lint)",
+                                      "Bash(npm run build)",
+                                      "Bash(npm test*)",
+                                      "Bash(git status*)",
+                                      "Bash(git diff*)",
+                                      "Bash(git log*)",
+                                      "Bash(gitleaks detect*)",
+                                      "Bash(python3 scripts/run_redteam_suite.py)",
+                                      "Bash(winget validate*)"
+                                  ],
+                        "ask":  [
+                                    "Bash(git commit*)",
+                                    "Bash(git push*)",
+                                    "Bash(gh pr create*)",
+                                    "Bash(gh release*)",
+                                    "Bash(gh repo edit*)",
+                                    "Bash(npx vercel*)",
+                                    "Bash(netlify deploy*)",
+                                    "Bash(gcloud*)",
+                                    "Bash(supabase db push*)"
+                                ],
+                        "deny":  [
+                                     "Read(./.env)",
+                                     "Read(./.env.local)",
+                                     "Read(./.env.production*)",
+                                     "Read(./sync_notion.py)",
+                                     "Read(./.vercel/**)",
+                                     "Read(/mnt/c/dev/caplane/**)",
+                                     "Read(C:/dev/caplane/**)",
+                                     "Read(**/engagements/**)",
+                                     "Edit(./.env*)",
+                                     "Edit(./sync_notion.py)",
+                                     "Edit(./.vercel/**)",
+                                     "Bash(git add -A*)",
+                                     "Bash(git add .*)",
+                                     "Bash(git push --force*)",
+                                     "Bash(git push -f*)",
+                                     "Bash(rm -rf /*)"
+                                 ]
+                    },
+    "hooks":  {
+                  "PreToolUse":  [
+                                     {
+                                         "matcher":  "Bash",
+                                         "hooks":  [
+                                                       {
+                                                           "type":  "command",
+                                                           "command":  "node -e \"const fs=require(\u0027fs\u0027),d=JSON.parse(fs.readFileSync(0,\u0027utf8\u0027)||\u0027{}\u0027),c=(d.tool_input\u0026\u0026d.tool_input.command)||\u0027\u0027;const bad=[/\\bgit\\s+add\\s+(-A|--all|\\.(?:\\s|$))/,/\\bgit\\s+push\\s+(--force|-f)\\b/,/sync_notion\\.py/,/\\.env\\.local/,/dev[\\\\\\/]caplane(?![a-z0-9_-])/i,/engagements[\\\\\\/]/i,/dataset-qym-042/i];if(bad.some(r=\u003er.test(c))){console.error(\u0027BLOCKED BY QUANYOM HOOK\u0027);process.exit(2);}\""
+                                                       }
+                                                   ]
+                                     }
+                                 ],
+                  "PostToolUse":  [
+                                      {
+                                          "matcher":  "Edit|Write",
+                                          "hooks":  [
+                                                        {
+                                                            "type":  "command",
+                                                            "command":  "node -e \"const fs=require(\u0027fs\u0027),d=JSON.parse(fs.readFileSync(0,\u0027utf8\u0027)||\u0027{}\u0027),p=(d.tool_input\u0026\u0026d.tool_input.file_path)||\u0027\u0027,n=p.replace(/\\\\/g,\u0027/\u0027);if(!p||!fs.existsSync(p)||[\u0027.claude/\u0027,\u0027test\u0027,\u0027spec\u0027,\u0027BLUEPRINT\u0027].some(x=\u003en.includes(x)))process.exit(0);const t=fs.readFileSync(p,\u0027utf8\u0027);if([/AIza[0-9A-Za-z\\-_]{20,}/,/sk-[0-9A-Za-z]{20,}/,/sb_secret_[0-9A-Za-z_]{16,}/,/re_[0-9A-Za-z_]{20,}/,/dangerouslySetInnerHTML/,/\\beval\\s*\\(/,/new\\s+Function\\s*\\(/].some(r=\u003er.test(t))){console.error(\u0027BLOCKED SECRET/SINK:\u0027,p);process.exit(2);}\""
+                                                        }
+                                                    ]
+                                      }
+                                  ]
+              }
+}

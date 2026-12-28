@@ -236,6 +236,28 @@ impl ProxyEngine {
             return Err(ProxyError::Forbidden("proxy is in lockdown mode".into()));
         }
 
+        // An active kill blocks in every mode. It runs before pins, rate limits
+        // and approvals, so a killed call consumes no quota, approval or nonce.
+        if self
+            .gate
+            .is_killed(&env.agent_id, &env.tool, &env.session_id)
+        {
+            let dur = start.elapsed().as_micros() as u64;
+            let _ = self.ledger.record(
+                &env.session_id,
+                &env.agent_id,
+                &env.tool,
+                "deny",
+                "kill switch active",
+                self.mode.as_str(),
+                &args_for_receipt,
+                &nonce,
+                now_unix_ms,
+                dur,
+            );
+            return Err(ProxyError::Forbidden("kill switch active".into()));
+        }
+
         // Tool-schema SHA-256 hash pinning (rug-pull detection)
         if let Err(err) = self.pins.verify(&env.tool, &env.schema_json) {
             self.controls.record_denial(&env.agent_id, &env.session_id);
@@ -709,15 +731,17 @@ pub fn handle_http_connection(
         let _ = write_http(&mut stream, 400, r#"{"error":"invalid utf-8"}"#);
         return;
     };
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
     let resp_json = {
         let Ok(mut eng) = engine.lock() else {
             let _ = write_http(&mut stream, 500, r#"{"error":"lock poisoned"}"#);
             return;
         };
+        // Stamp under the lock so receipt times never run backwards in a chain
+        // when requests are concurrent (chain verification rejects that).
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         eng.handle_jsonrpc_str(body_str, upstream.as_ref(), now_ms)
     };
     let _ = write_http(&mut stream, 200, &resp_json.to_string());

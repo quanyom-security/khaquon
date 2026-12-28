@@ -1,0 +1,10 @@
+{
+  "note": "Test-only key (seed = 32 x 0x09). Signed by quanyom-ui api/lib/entitlement.ts.",
+  "pubkeyHex": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+  "envelope": {
+    "v": 1,
+    "keyId": "ent-test-1",
+    "payloadB64": "eyJ2IjoxLCJhdWQiOiJraGFxdW9uLWRlc2t0b3AiLCJlbnRpdGxlbWVudElkIjoiZS1maXh0dXJlIiwib3JnSWQiOiJvLWZpeHR1cmUiLCJwbGFuVGllciI6InRlYW0iLCJmZWF0dXJlcyI6WyJwb2xpY3lfcGFja3NfdW5saW1pdGVkIiwicG9saWN5X3N5bmMiXSwiZGV2aWNlSWQiOm51bGwsImlzc3VlZEF0VW5peE1zIjoxODAwMDAwMDAwMDAwLCJleHBpcmVzQXRVbml4TXMiOjE4MDAwODY0MDAwMDAsIm9mZmxpbmVHcmFjZVVudGlsVW5peE1zIjoxODAwNjkxMjAwMDAwfQ",
+    "sigB64": "JQw4gj0s8vo7IFITowTtaOS-BRAZj_9Way0oX7SqEPb1TqLh6PsheTKqLg24bkeMntnzBRDBN7hKIdfXb3s_Cw"
+  }
+}

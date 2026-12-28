@@ -8,8 +8,8 @@ use caplane_receipts::{
 };
 use caplane_scan::cbom::{generate_cbom, render_cbom_terminal};
 use caplane_scan::fs_guard::{
-    check_json_depth_bounded, read_file_bounded, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES,
-    DEFAULT_MAX_JSON_DEPTH,
+    check_json_depth_bounded, read_file_bounded, write_output_utf8, DEFAULT_MAX_FILES,
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_JSON_DEPTH,
 };
 use caplane_scan::model::{Result, ScanError, Severity, SkillVerdict};
 use caplane_scan::scanner::{render_sarif, render_terminal, run_scan, ScanOptions};
@@ -36,38 +36,6 @@ Usage:\n\
   caplane-scan self-test\n\
 \n\
 Exit codes: 0 = OK, 1 = findings/fail verdict above threshold, 2 = usage/io/verification error.\n"
-}
-
-fn write_output_utf8(output_path: Option<&str>, content: &str) -> Result<()> {
-    match output_path {
-        None => {
-            if content.ends_with('\n') {
-                print!("{content}");
-            } else {
-                println!("{content}");
-            }
-            Ok(())
-        }
-        Some(p) => {
-            if p.is_empty() {
-                return Err(ScanError::Usage("--output path cannot be empty".into()));
-            }
-            let path = Path::new(p);
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() || meta.is_dir() {
-                    return Err(ScanError::PathRejected(
-                        "--output refuses symlinks or directories".into(),
-                    ));
-                }
-            }
-            let mut normalized = content.to_string();
-            if !normalized.ends_with('\n') {
-                normalized.push('\n');
-            }
-            std::fs::write(path, normalized.as_bytes())
-                .map_err(|e| ScanError::Io(format!("write {p}: {e}")))
-        }
-    }
 }
 
 fn set_once(slot: &mut Option<String>, flag: &str, value: String) -> Result<()> {

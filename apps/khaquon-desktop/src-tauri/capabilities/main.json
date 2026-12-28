@@ -1,0 +1,30 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Everything the main window may call. No shell, file-system, HTTP or dialog access from the page: file pickers open on the Rust side.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-get-overview",
+    "allow-pick-target",
+    "allow-run-audit",
+    "allow-check-skill",
+    "allow-export-report",
+    "allow-list-packs",
+    "allow-import-pack",
+    "allow-remove-pack",
+    "allow-start-proxy",
+    "allow-stop-proxy",
+    "allow-kill-proxy",
+    "allow-reset-kill",
+    "allow-proxy-snapshot",
+    "allow-run-redteam",
+    "allow-verify-receipts",
+    "allow-save-vpc-url",
+    "allow-import-entitlement",
+    "allow-remove-entitlement",
+    "allow-export-evidence"
+  ]
+}
