@@ -75,6 +75,17 @@ impl Gate {
         self.kill.is_blocked(agent, tool, session)
     }
 
+    /// True if the tool may be shown to this caller: allowlisted and not killed.
+    pub fn is_listed(&self, agent: &str, session: &str, tool: &str) -> bool {
+        !self.is_killed(agent, tool, session)
+            && self
+                .policy
+                .current()
+                .allowed_tools
+                .iter()
+                .any(|t| t == tool)
+    }
+
     pub fn clear_taint_after_approval(&mut self, session: &str) {
         if let Some(taint) = self.taints.get_mut(session) {
             taint.clear_after_approval();

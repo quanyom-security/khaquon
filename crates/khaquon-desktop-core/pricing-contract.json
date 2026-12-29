@@ -19,7 +19,7 @@
         "Up to 3 shared policy packs locally",
         "caplane-scan + CycloneDX 1.7 CBOM export",
         "Offline Ed25519 ReceiptV2 verification (rc=2 on tamper)",
-        "Local caplane-proxy (<2 ms p95) and 7/7 local red-team suite",
+        "Local caplane-proxy (<2 ms p95) and local red-team suite",
         "Zero-upload grader and QYM-042 benchmark dataset (CC BY 4.0)"
       ]
     },

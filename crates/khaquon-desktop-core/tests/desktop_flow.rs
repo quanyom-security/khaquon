@@ -25,8 +25,12 @@ fn upstream(delay: Duration) -> (String, Arc<AtomicUsize>) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
-            let _ = stream.read(&mut [0u8; 8192]);
-            counter.fetch_add(1, Ordering::SeqCst);
+            let mut request = [0u8; 8192];
+            let n = stream.read(&mut request).unwrap_or(0);
+            // Count tool executions; the proxy also asks for the tool list.
+            if !String::from_utf8_lossy(&request[..n]).contains("tools/list") {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
             std::thread::sleep(delay);
             let body = r#"{"ok":true}"#;
             let _ = write!(
@@ -217,12 +221,14 @@ fn evidence_pack_is_complete_and_checksummed() {
     let out = evidence::export(dir.path(), &target, &report, &suite, None, 1).unwrap();
     let sums = std::fs::read_to_string(out.join("SHA256SUMS")).unwrap();
     assert!(!sums.contains('\r'));
-    assert_eq!(sums.lines().count(), 5);
+    // SARIF, CBOM, red-team, PQC status, summary and the two dossier files.
+    assert_eq!(sums.lines().count(), 7);
+    assert!(sums.contains("dossier.html") && sums.contains("dossier.json"));
     for line in sums.lines() {
         let (sha, name) = line.split_once("  ").unwrap();
         let bytes = std::fs::read(out.join(name)).unwrap();
         assert_eq!(caplane_receipts::sha256_hex(&bytes), sha, "{name}");
     }
     let summary = std::fs::read_to_string(out.join("SUMMARY.md")).unwrap();
-    assert!(summary.contains("7/7") && summary.contains("not a\n"));
+    assert!(summary.contains("16/16") && summary.contains("not a\n"));
 }

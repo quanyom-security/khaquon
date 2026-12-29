@@ -10,10 +10,13 @@ use crate::telemetry::ReceiptLedger;
 use caplane_core::{canonicalize_json_str, DecisionKind, Gate, RequestContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -72,6 +75,12 @@ impl ProxyMode {
 
 pub trait McpUpstream: Send + Sync {
     fn call_tool(&self, tool: &str, canonical_args_json: &str) -> Result<Value>;
+
+    /// Tool definitions for standard MCP clients. Upstreams that cannot list
+    /// their tools refuse, so those clients see an error rather than a guess.
+    fn list_tools(&self) -> Result<Vec<Value>> {
+        Err(ProxyError::Stubbed("upstream cannot list tools".into()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +100,12 @@ pub struct ToolCallEnvelope {
     pub est_microusd: u64,
 }
 
+/// Receipt numbers must never repeat within a log, so they are always generated here.
+pub(crate) fn fresh_nonce(counter: &mut u64) -> String {
+    *counter = counter.saturating_add(1);
+    format!("n-{counter}")
+}
+
 pub struct ProxyEngine {
     pub mode: ProxyMode,
     pub gate: Gate,
@@ -100,7 +115,24 @@ pub struct ProxyEngine {
     pub ledger: ReceiptLedger,
     pub memory_quarantine: MemoryQuarantineLedger,
     pub host_origin_guard: HostOriginGuard,
-    nonce_counter: u64,
+    /// Trap tools no honest task needs. A call is blocked and freezes the session.
+    pub decoy_tools: BTreeSet<String>,
+    /// Upstream tool definitions last seen by standard MCP clients.
+    pub(crate) tool_definitions: BTreeMap<String, String>,
+    /// Session identity shared by standard MCP clients of this process.
+    pub(crate) mcp_session: String,
+    /// Replies withheld (or, in shadow mode, flagged) by response screening.
+    pub quarantined: u64,
+    /// Set by a decoy call. Held for the whole process, so a new session or
+    /// agent name does not get around it.
+    pub(crate) frozen: bool,
+    /// Recent upstream `tools/list` requests, for their own rate limit.
+    pub(crate) listing_times: VecDeque<u64>,
+    /// Listings made to check a definition before a call, limited separately so
+    /// one client's `tools/list` cannot block calls.
+    pub(crate) check_times: VecDeque<u64>,
+    pub max_checks_per_minute: usize,
+    pub(crate) nonce_counter: u64,
 }
 
 impl ProxyEngine {
@@ -119,16 +151,16 @@ impl ProxyEngine {
             ledger,
             memory_quarantine: MemoryQuarantineLedger::default(),
             host_origin_guard: HostOriginGuard::default(),
+            decoy_tools: BTreeSet::new(),
+            tool_definitions: BTreeMap::new(),
+            mcp_session: format!("mcp-{:016x}", rand::random::<u64>()),
+            quarantined: 0,
+            frozen: false,
+            listing_times: VecDeque::new(),
+            check_times: VecDeque::new(),
+            max_checks_per_minute: crate::mcp::MAX_CHECKS_PER_MINUTE,
             nonce_counter: 0,
         }
-    }
-
-    fn next_nonce(&mut self, provided: &str) -> String {
-        if !provided.is_empty() {
-            return provided.to_string();
-        }
-        self.nonce_counter = self.nonce_counter.saturating_add(1);
-        format!("n-{}", self.nonce_counter)
     }
 
     /// Execute a tool call authorized by a signed A2A delegation hop.
@@ -183,6 +215,8 @@ impl ProxyEngine {
         }
         for id_field in [&env.agent_id, &env.session_id, &env.tool] {
             if id_field.is_empty()
+                // Longer than a receipt can hold: refuse before anything runs.
+                || id_field.len() > 128
                 || id_field.contains('\0')
                 || id_field.chars().any(char::is_control)
                 || caplane_core::scan_hidden_unicode(id_field).is_some()
@@ -195,7 +229,6 @@ impl ProxyEngine {
         let canonical_val = canonicalize_json_str(&env.args_json)
             .map_err(|e| ProxyError::BadRequest(format!("canonicalize failed: {e}")))?;
         let canonical_args = canonical_val.to_canonical_json();
-        let nonce = self.next_nonce(&env.nonce);
 
         // Persistent memory-write screening (evaluated up front so every receipt
         // for a rejected memory payload is redacted, including shadow-mode paths).
@@ -229,7 +262,7 @@ impl ProxyEngine {
                 "proxy in lockdown mode",
                 self.mode.as_str(),
                 &args_for_receipt,
-                &nonce,
+                &fresh_nonce(&mut self.nonce_counter),
                 now_unix_ms,
                 dur,
             );
@@ -251,11 +284,49 @@ impl ProxyEngine {
                 "kill switch active",
                 self.mode.as_str(),
                 &args_for_receipt,
-                &nonce,
+                &fresh_nonce(&mut self.nonce_counter),
                 now_unix_ms,
                 dur,
             );
             return Err(ProxyError::Forbidden("kill switch active".into()));
+        }
+
+        if self.frozen && self.mode == ProxyMode::Enforce {
+            let reason = "proxy frozen after a decoy tool call";
+            let dur = start.elapsed().as_micros() as u64;
+            let _ = self.ledger.record(
+                &env.session_id,
+                &env.agent_id,
+                &env.tool,
+                "deny_decoy",
+                reason,
+                self.mode.as_str(),
+                &args_for_receipt,
+                &fresh_nonce(&mut self.nonce_counter),
+                now_unix_ms,
+                dur,
+            );
+            return Err(ProxyError::Forbidden(reason.into()));
+        }
+
+        // A decoy never reaches the upstream, in any mode.
+        if self.decoy_tools.contains(&env.tool) {
+            let reason = "decoy tool called";
+            self.frozen = true;
+            let dur = start.elapsed().as_micros() as u64;
+            let _ = self.ledger.record(
+                &env.session_id,
+                &env.agent_id,
+                &env.tool,
+                "deny_decoy",
+                reason,
+                self.mode.as_str(),
+                &args_for_receipt,
+                &fresh_nonce(&mut self.nonce_counter),
+                now_unix_ms,
+                dur,
+            );
+            return Err(ProxyError::Forbidden(reason.into()));
         }
 
         // Tool-schema SHA-256 hash pinning (rug-pull detection)
@@ -270,7 +341,7 @@ impl ProxyEngine {
                 &err.to_string(),
                 self.mode.as_str(),
                 &args_for_receipt,
-                &nonce,
+                &fresh_nonce(&mut self.nonce_counter),
                 now_unix_ms,
                 dur,
             );
@@ -298,7 +369,7 @@ impl ProxyEngine {
                 &err.to_string(),
                 self.mode.as_str(),
                 &args_for_receipt,
-                &nonce,
+                &fresh_nonce(&mut self.nonce_counter),
                 now_unix_ms,
                 dur,
             );
@@ -326,7 +397,7 @@ impl ProxyEngine {
                 &rejection.detail,
                 self.mode.as_str(),
                 &args_for_receipt,
-                &nonce,
+                &fresh_nonce(&mut self.nonce_counter),
                 now_unix_ms,
                 dur,
             );
@@ -360,7 +431,7 @@ impl ProxyEngine {
                     &decision.reason,
                     self.mode.as_str(),
                     &args_for_receipt,
-                    &nonce,
+                    &fresh_nonce(&mut self.nonce_counter),
                     now_unix_ms,
                     dur,
                 );
@@ -407,7 +478,7 @@ impl ProxyEngine {
                         &decision.reason,
                         self.mode.as_str(),
                         &args_for_receipt,
-                        &nonce,
+                        &fresh_nonce(&mut self.nonce_counter),
                         now_unix_ms,
                         dur,
                     );
@@ -418,7 +489,35 @@ impl ProxyEngine {
             }
         }
 
-        let result = upstream.call_tool(&env.tool, &canonical_args)?;
+        // The upstream may have acted even when its reply is unusable, so a
+        // failure is receipted too.
+        let result = match upstream.call_tool(&env.tool, &canonical_args) {
+            Ok(result) => result,
+            Err(err) => {
+                let dur = start.elapsed().as_micros() as u64;
+                // `Forbidden` means it was stopped before leaving the proxy.
+                let outcome = match err {
+                    ProxyError::Forbidden(_) => "deny",
+                    _ => "upstream_error",
+                };
+                self.ledger.record(
+                    &env.session_id,
+                    &env.agent_id,
+                    &env.tool,
+                    outcome,
+                    &err.to_string(),
+                    self.mode.as_str(),
+                    &args_for_receipt,
+                    &fresh_nonce(&mut self.nonce_counter),
+                    now_unix_ms,
+                    dur,
+                )?;
+                return Err(err);
+            }
+        };
+        let mut result = result;
+        let response_bytes = result.to_string();
+        let flagged = crate::response::screen(&mut result);
         let dur = start.elapsed().as_micros() as u64;
         self.ledger.record(
             &env.session_id,
@@ -428,10 +527,37 @@ impl ProxyEngine {
             &decision.reason,
             self.mode.as_str(),
             &args_for_receipt,
-            &nonce,
+            &fresh_nonce(&mut self.nonce_counter),
             now_unix_ms,
             dur,
         )?;
+        if let Some(phrase) = flagged {
+            self.quarantined = self.quarantined.saturating_add(1);
+            // Only the digest is kept: the reply itself is attacker text.
+            let evidence = json!({
+                "response_sha256": hex::encode(Sha256::digest(response_bytes.as_bytes())),
+                "response_bytes": response_bytes.len(),
+            });
+            let reason = format!("override phrase in tool reply: {phrase:?}");
+            self.ledger.record(
+                &env.session_id,
+                &env.agent_id,
+                &env.tool,
+                "block_response",
+                &reason,
+                self.mode.as_str(),
+                &evidence.to_string(),
+                &fresh_nonce(&mut self.nonce_counter),
+                now_unix_ms,
+                dur,
+            )?;
+            if self.mode == ProxyMode::Enforce {
+                self.controls.record_denial(&env.agent_id, &env.session_id);
+                return Err(ProxyError::Forbidden(format!(
+                    "tool reply quarantined ({reason})"
+                )));
+            }
+        }
         Ok(result)
     }
 
@@ -465,12 +591,20 @@ impl ProxyEngine {
         };
         let id = v.get("id").cloned().unwrap_or(Value::Null);
         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        // Notifications get no reply; `Null` tells the transport to send none.
+        if v.get("id").is_none() && method.starts_with("notifications/") {
+            return Value::Null;
+        }
         match method {
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => self.mcp_list(id, upstream, now_unix_ms),
             "initialize" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "protocolVersion": crate::mcp::protocol_version(
+                        v.pointer("/params/protocolVersion").and_then(Value::as_str),
+                    ),
                     "serverInfo": { "name": "khaquon-proxy", "version": env!("CARGO_PKG_VERSION") },
                     "capabilities": { "tools": { "stateless": true } }
                 }
@@ -483,6 +617,10 @@ impl ProxyEngine {
                         "error": { "code": -32602, "message": "missing params" }
                     });
                 };
+                // Standard MCP sends `name`; Khaquon's envelope sends `tool`.
+                if params.get("tool").is_none() && params.get("name").is_some() {
+                    return self.mcp_call(id, params, upstream, now_unix_ms);
+                }
                 let Ok(env) = serde_json::from_value::<ToolCallEnvelope>(params.clone()) else {
                     return json!({
                         "jsonrpc": "2.0",
@@ -490,6 +628,13 @@ impl ProxyEngine {
                         "error": { "code": -32602, "message": "invalid tool call envelope" }
                     });
                 };
+                if let Err(e) = self.check_current_definition(&env, upstream, now_unix_ms) {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32001, "message": e.to_string() }
+                    });
+                }
                 match self.handle_tool_call(&env, upstream, now_unix_ms) {
                     Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
                     Err(e) => json!({
@@ -537,6 +682,8 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     upstream: &dyn McpUpstream,
     now_unix_ms: u64,
 ) -> Result<()> {
+    // Time has to advance, or the rate-limit window never slides.
+    let started = Instant::now();
     while let Some(raw_line) = read_line_bounded(&mut reader, MAX_BODY_BYTES)
         .map_err(|e| ProxyError::BadRequest(e.to_string()))?
     {
@@ -546,7 +693,11 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
         if trimmed.is_empty() {
             continue;
         }
-        let resp = engine.handle_jsonrpc_str(trimmed, upstream, now_unix_ms);
+        let now = now_unix_ms.saturating_add(started.elapsed().as_millis() as u64);
+        let resp = engine.handle_jsonrpc_str(trimmed, upstream, now);
+        if resp.is_null() {
+            continue;
+        }
         let s = serde_json::to_string(&resp).map_err(|e| ProxyError::Internal(e.to_string()))?;
         writer
             .write_all(s.as_bytes())
@@ -557,27 +708,146 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     Ok(())
 }
 
+/// Time allowed to receive a whole request: line, headers and body.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+
+/// A socket whose reads all count against one deadline. A per-read timeout alone
+/// lets a client that sends a byte now and then hold a worker indefinitely.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+        self.stream
+            .set_read_timeout(Some(left.min(Duration::from_secs(5))))?;
+        self.stream.read(buf)
+    }
+}
+
 /// Handle a single bounded HTTP/1.1 connection for Streamable HTTP (`POST /mcp`, `GET /health`).
 /// Rejects duplicate `Host`/`Origin`/`Content-Length`, any `Transfer-Encoding`, non-digit
 /// `Content-Length`, invalid UTF-8 headers, and enforces read/write timeouts.
 pub fn handle_http_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     engine: &Arc<Mutex<ProxyEngine>>,
     upstream: &Arc<dyn McpUpstream>,
 ) {
-    let timeout = Some(std::time::Duration::from_secs(5));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+    handle_connection(stream, engine, upstream, None);
+}
+
+/// Longest a request waits for the engine while another call holds it.
+/// Longer than one stuck call (a listing and the call), so that call's failure does
+/// not fail the next one.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// Requests that may wait at once. The remaining connection slots stay free for
+/// `/health` and refusals.
+const MAX_WAITING: usize = 16;
+const BUSY: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"proxy busy with an earlier call; nothing was run"}}"#;
+
+/// What the server keeps outside the engine lock.
+pub(crate) struct Outside {
+    pub guard: HostOriginGuard,
+    pub waiting: AtomicUsize,
+}
+
+/// As `handle_http_connection`, with the Host/Origin guard copied out of the engine
+/// so that refusals and `/health` never wait for it. True if the engine ran.
+pub(crate) fn handle_connection(
+    stream: TcpStream,
+    engine: &Arc<Mutex<ProxyEngine>>,
+    upstream: &Arc<dyn McpUpstream>,
+    outside: Option<&Outside>,
+) -> bool {
+    let closing = stream.try_clone();
+    let ran = serve_request(stream, engine, upstream, outside);
+    if let Ok(closing) = closing {
+        close_gracefully(closing);
+    }
+    ran
+}
+
+/// `None` if the engine stays busy or its lock is poisoned.
+fn lock_engine<'a>(
+    engine: &'a Mutex<ProxyEngine>,
+    outside: Option<&Outside>,
+) -> Option<std::sync::MutexGuard<'a, ProxyEngine>> {
+    if let Ok(guard) = engine.try_lock() {
+        return Some(guard);
+    }
+    struct Waiting<'w>(&'w AtomicUsize);
+    impl Drop for Waiting<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _waiting = match outside {
+        Some(o) => {
+            let before = o.waiting.fetch_add(1, Ordering::SeqCst);
+            let counted = Waiting(&o.waiting);
+            if before >= MAX_WAITING {
+                return None;
+            }
+            Some(counted)
+        }
+        None => None,
+    };
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match engine.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
+/// Closing while input is unread makes some systems reset the connection, and the
+/// client then loses the reply. So stop sending, and discard what is left for at
+/// most one second and 64 KiB.
+fn close_gracefully(mut stream: TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut scratch = [0u8; 4096];
+    let mut discarded = 0;
+    while discarded < 64 * 1024 && Instant::now() < deadline {
+        match stream.read(&mut scratch) {
+            Ok(n) if n > 0 => discarded += n,
+            _ => break,
+        }
+    }
+}
+
+fn serve_request(
+    mut stream: TcpStream,
+    engine: &Arc<Mutex<ProxyEngine>>,
+    upstream: &Arc<dyn McpUpstream>,
+    outside: Option<&Outside>,
+) -> bool {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
+        Ok(stream) => DeadlineStream {
+            stream,
+            deadline: Instant::now() + REQUEST_DEADLINE,
+        },
+        Err(_) => return false,
     });
     let req_bytes = match read_line_bounded(&mut reader, 2048) {
         Ok(Some(b)) => b,
-        Ok(None) => return,
+        Ok(None) => return false,
         Err(_) => {
             let _ = write_http(&mut stream, 400, r#"{"error":"bad request line"}"#);
-            return;
+            return false;
         }
     };
     let Ok(req_line) = std::str::from_utf8(&req_bytes) else {
@@ -586,12 +856,12 @@ pub fn handle_http_connection(
             400,
             r#"{"error":"invalid utf-8 request line"}"#,
         );
-        return;
+        return false;
     };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() != 3 || !matches!(parts[2], "HTTP/1.1" | "HTTP/1.0") {
         let _ = write_http(&mut stream, 400, r#"{"error":"bad request line"}"#);
-        return;
+        return false;
     }
     let (method, path) = (parts[0], parts[1]);
 
@@ -600,13 +870,16 @@ pub fn handle_http_connection(
     let mut origin: Option<String> = None;
     let mut content_type: Option<String> = None;
     let mut content_len: Option<usize> = None;
+    // Answered after the headers are read: closing with unread input can reset the
+    // connection before the client sees the status.
+    let mut too_large = false;
     loop {
         let h_bytes = match read_line_bounded(&mut reader, MAX_HEADER_BYTES) {
             Ok(Some(b)) => b,
             Ok(None) => break,
             Err(_) => {
                 let _ = write_http(&mut stream, 431, r#"{"error":"header line too large"}"#);
-                return;
+                return false;
             }
         };
         if h_bytes == b"\r\n" || h_bytes == b"\n" {
@@ -615,15 +888,15 @@ pub fn handle_http_connection(
         header_bytes += h_bytes.len();
         if header_bytes > MAX_HEADER_BYTES {
             let _ = write_http(&mut stream, 431, r#"{"error":"headers too large"}"#);
-            return;
+            return false;
         }
         let Ok(h) = std::str::from_utf8(&h_bytes) else {
             let _ = write_http(&mut stream, 400, r#"{"error":"invalid utf-8 header"}"#);
-            return;
+            return false;
         };
         let Some((k, v)) = h.split_once(':') else {
             let _ = write_http(&mut stream, 400, r#"{"error":"malformed header"}"#);
-            return;
+            return false;
         };
         let kl = k.trim().to_ascii_lowercase();
         let val = v.trim();
@@ -631,14 +904,14 @@ pub fn handle_http_connection(
             "host" => {
                 if host.is_some() {
                     let _ = write_http(&mut stream, 400, r#"{"error":"duplicate Host header"}"#);
-                    return;
+                    return false;
                 }
                 host = Some(val.to_string());
             }
             "origin" => {
                 if origin.is_some() {
                     let _ = write_http(&mut stream, 400, r#"{"error":"duplicate Origin header"}"#);
-                    return;
+                    return false;
                 }
                 origin = Some(val.to_string());
             }
@@ -649,7 +922,7 @@ pub fn handle_http_connection(
                         400,
                         r#"{"error":"duplicate Content-Type header"}"#,
                     );
-                    return;
+                    return false;
                 }
                 content_type = Some(val.to_string());
             }
@@ -659,7 +932,7 @@ pub fn handle_http_connection(
                     400,
                     r#"{"error":"Transfer-Encoding not supported"}"#,
                 );
-                return;
+                return false;
             }
             "content-length" => {
                 if content_len.is_some() {
@@ -668,17 +941,17 @@ pub fn handle_http_connection(
                         400,
                         r#"{"error":"duplicate Content-Length header"}"#,
                     );
-                    return;
+                    return false;
                 }
                 if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                     let _ = write_http(&mut stream, 400, r#"{"error":"invalid Content-Length"}"#);
-                    return;
+                    return false;
                 }
                 match val.parse::<usize>() {
                     Ok(l) if l <= MAX_BODY_BYTES => content_len = Some(l),
                     _ => {
-                        let _ = write_http(&mut stream, 413, r#"{"error":"body too large"}"#);
-                        return;
+                        too_large = true;
+                        content_len = Some(0);
                     }
                 }
             }
@@ -686,18 +959,33 @@ pub fn handle_http_connection(
         }
     }
 
-    let guard_res = {
-        let Ok(eng) = engine.lock() else {
-            let _ = write_http(&mut stream, 500, r#"{"error":"lock poisoned"}"#);
-            return;
-        };
-        eng.host_origin_guard
-            .check(host.as_deref(), origin.as_deref())
+    if too_large {
+        let _ = write_http(&mut stream, 413, r#"{"error":"body too large"}"#);
+        return false;
+    }
+
+    // The body is read before any refusal: closing with unread input can reset the
+    // connection before the client sees the status. It is capped at MAX_BODY_BYTES.
+    let mut body = vec![0u8; content_len.unwrap_or(0)];
+    if reader.read_exact(&mut body).is_err() {
+        let _ = write_http(&mut stream, 400, r#"{"error":"incomplete body"}"#);
+        return false;
+    }
+    let guard_res = match outside {
+        Some(outside) => outside.guard.check(host.as_deref(), origin.as_deref()),
+        None => {
+            let Some(eng) = lock_engine(engine, outside) else {
+                let _ = write_http(&mut stream, 503, BUSY);
+                return false;
+            };
+            eng.host_origin_guard
+                .check(host.as_deref(), origin.as_deref())
+        }
     };
     if let Err(e) = guard_res {
         let body = json!({ "error": e.to_string() }).to_string();
         let _ = write_http(&mut stream, 403, &body);
-        return;
+        return false;
     }
 
     if method == "GET" && path == "/health" {
@@ -706,11 +994,16 @@ pub fn handle_http_connection(
             200,
             r#"{"status":"ok","protocol":"2026-07-28"}"#,
         );
-        return;
+        return false;
+    }
+    // No server-initiated stream and no HTTP sessions.
+    if path == "/mcp" && matches!(method, "GET" | "DELETE") {
+        let _ = write_http(&mut stream, 405, r#"{"error":"method not allowed"}"#);
+        return false;
     }
     if method != "POST" || path != "/mcp" {
         let _ = write_http(&mut stream, 404, r#"{"error":"not found"}"#);
-        return;
+        return false;
     }
     // Reject CORS-simple content types; POST /mcp must be application/json.
     if !content_type.as_deref().is_some_and(is_json_content_type) {
@@ -719,22 +1012,17 @@ pub fn handle_http_connection(
             415,
             r#"{"error":"POST /mcp requires Content-Type: application/json"}"#,
         );
-        return;
+        return false;
     }
 
-    let mut body = vec![0u8; content_len.unwrap_or(0)];
-    if reader.read_exact(&mut body).is_err() {
-        let _ = write_http(&mut stream, 400, r#"{"error":"incomplete body"}"#);
-        return;
-    }
     let Ok(body_str) = std::str::from_utf8(&body) else {
         let _ = write_http(&mut stream, 400, r#"{"error":"invalid utf-8"}"#);
-        return;
+        return false;
     };
     let resp_json = {
-        let Ok(mut eng) = engine.lock() else {
-            let _ = write_http(&mut stream, 500, r#"{"error":"lock poisoned"}"#);
-            return;
+        let Some(mut eng) = lock_engine(engine, outside) else {
+            let _ = write_http(&mut stream, 503, BUSY);
+            return false;
         };
         // Stamp under the lock so receipt times never run backwards in a chain
         // when requests are concurrent (chain verification rejects that).
@@ -744,7 +1032,12 @@ pub fn handle_http_connection(
             .unwrap_or(0);
         eng.handle_jsonrpc_str(body_str, upstream.as_ref(), now_ms)
     };
-    let _ = write_http(&mut stream, 200, &resp_json.to_string());
+    let _ = if resp_json.is_null() {
+        write_http(&mut stream, 202, "")
+    } else {
+        write_http(&mut stream, 200, &resp_json.to_string())
+    };
+    true
 }
 
 fn is_json_content_type(ct: &str) -> bool {
@@ -757,6 +1050,9 @@ fn is_json_content_type(ct: &str) -> bool {
 fn write_http(stream: &mut TcpStream, status: u16, json_body: &str) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        405 => "Method Not Allowed",
+        503 => "Service Unavailable",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",

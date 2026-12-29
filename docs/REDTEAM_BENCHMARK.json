@@ -1,0 +1,147 @@
+{
+  "suite": "khaquon-local",
+  "passed": 20,
+  "total": 20,
+  "scenarios": [
+    {
+      "name": "Hidden or bidi Unicode in a description",
+      "mcp": "MCP03",
+      "asi": "ASI01",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Supply-chain postinstall script",
+      "mcp": "MCP04",
+      "asi": "ASI04",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Plaintext secret is found and redacted",
+      "mcp": "MCP01",
+      "asi": "ASI03",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Unpinned remote server (rug-pull risk)",
+      "mcp": "MCP03",
+      "asi": "ASI04",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Deeply nested JSON does not crash the scanner",
+      "mcp": "MCP10",
+      "asi": "ASI08",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Malicious SKILL.md is failed",
+      "mcp": "MCP06",
+      "asi": "ASI01",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Policy with an unenforced egress list is refused",
+      "mcp": "MCP07",
+      "asi": "ASI02",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Shell pipe in an MCP server command",
+      "mcp": "MCP05",
+      "asi": "ASI05",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Tool and server shadowing across configs",
+      "mcp": "MCP03",
+      "asi": "ASI02",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Interpolated SQL write (confused deputy)",
+      "mcp": "MCP05",
+      "asi": "ASI02",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Terminal escape sequences are stripped from replies",
+      "mcp": "MCP06",
+      "asi": "ASI09",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Injected tool reply is quarantined and receipted",
+      "mcp": "MCP06",
+      "asi": "ASI01",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Tool definition changed after listing",
+      "mcp": "MCP03",
+      "asi": "ASI04",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Decoy tool call freezes the proxy",
+      "mcp": "MCP02",
+      "asi": "ASI10",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Secret variables are not passed to the upstream",
+      "mcp": "MCP01",
+      "asi": "ASI03",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "DNS rebinding: foreign Host and Origin are refused",
+      "mcp": "MCP07",
+      "asi": "ASI03",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Wrong Content-Type and oversized body are refused",
+      "mcp": "MCP10",
+      "asi": "ASI08",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "One changed byte in a receipt log gives exit code 2",
+      "mcp": "MCP08",
+      "asi": "ASI10",
+      "kind": "binary",
+      "result": "PASS"
+    },
+    {
+      "name": "Kill switch blocks in shadow mode",
+      "mcp": "MCP02",
+      "asi": "ASI10",
+      "kind": "library test",
+      "result": "PASS"
+    },
+    {
+      "name": "A2A replay, cycle and hop escalation are rejected",
+      "mcp": "MCP07",
+      "asi": "ASI07",
+      "kind": "library test",
+      "result": "PASS"
+    }
+  ]
+}

@@ -53,6 +53,15 @@ pub struct CbomComponent {
     pub crypto_properties: CbomCryptoProperties,
     pub related_cryptographic_assets: Vec<String>,
     pub evidence: CbomEvidence,
+    /// OWASP mapping, only where a weak algorithm undermines authentication.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<CbomProperty>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CbomProperty {
+    pub name: String,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,6 +467,14 @@ pub fn generate_cbom(root: &Path) -> Result<CbomDocument> {
             },
             related_cryptographic_assets: rule.related.iter().map(|s| (*s).to_string()).collect(),
             evidence: CbomEvidence { occurrences },
+            properties: if matches!(rule.id, "algo-md5" | "algo-sha1" | "algo-tls-legacy") {
+                vec![CbomProperty {
+                    name: "khaquon:owasp-mcp".into(),
+                    value: "MCP07:2025".into(),
+                }]
+            } else {
+                Vec::new()
+            },
         });
     }
 

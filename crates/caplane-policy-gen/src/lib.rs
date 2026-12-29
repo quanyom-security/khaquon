@@ -267,6 +267,18 @@ pub fn generate_policy_diff_from_jsonl(
             }
             continue;
         }
+        // One call writes several receipts when it fails a check. Only the
+        // forwarded ones count, and a decoy is never proposed.
+        let decision = payload.get("decision").and_then(|v| v.as_str());
+        if decision.is_some_and(|d| d != "allow") {
+            continue;
+        }
+        if payload.get("args_sha256").is_some() && warnings.len() < MAX_WARNINGS {
+            warnings.push(format!(
+                "line {}: arguments too large to record; not used for argument rules",
+                line_no + 1
+            ));
+        }
         *tool_calls.entry(tool.to_string()).or_insert(0) += 1;
 
         if let Some(args_str) = payload.get("args").and_then(|v| v.as_str()) {

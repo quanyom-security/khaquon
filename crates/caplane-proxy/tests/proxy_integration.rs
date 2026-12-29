@@ -1272,3 +1272,17 @@ fn vault_blocks_forbidden_headers_and_control_chars_and_replaces_duplicates() {
     assert_eq!(hdrs.len(), 1);
     assert_eq!(hdrs[0].1, "second");
 }
+
+#[test]
+fn named_variables_are_forwarded_but_injection_variables_are_refused() {
+    std::env::set_var("RT_NAMED_API_KEY", "synthetic");
+    let mut cmd = SecretlessVault::build_sanitized_command("x", &[], &[]);
+    SecretlessVault::forward_named(&mut cmd, &["RT_NAMED_API_KEY"]).unwrap();
+    assert!(cmd.get_envs().any(|(k, _)| k == "RT_NAMED_API_KEY"));
+    for name in ["NODE_OPTIONS", "PATH", "KHAQUON_SIGNING_KEY_HEX"] {
+        assert!(
+            SecretlessVault::forward_named(&mut cmd, &[name]).is_err(),
+            "{name}"
+        );
+    }
+}

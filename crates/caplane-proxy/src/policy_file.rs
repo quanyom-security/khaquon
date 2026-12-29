@@ -3,7 +3,7 @@
 use crate::proxy::MAX_BODY_BYTES;
 use caplane_core::{Policy, ToolEffect};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -12,6 +12,7 @@ use std::path::Path;
 pub struct LoadedPolicy {
     pub policy: Policy,
     pub tool_pins: BTreeMap<String, String>,
+    pub decoy_tools: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -35,6 +36,8 @@ struct PolicyFile {
     tool_pins: BTreeMap<String, String>,
     #[serde(default)]
     egress_allowlist: Vec<String>,
+    #[serde(default)]
+    decoy_tools: BTreeSet<String>,
 }
 
 fn default_version() -> u32 {
@@ -89,9 +92,19 @@ pub fn parse_policy_str(raw: &str) -> Result<LoadedPolicy, String> {
                 .into(),
         );
     }
+    if pf.decoy_tools.iter().any(|d| {
+        d.is_empty()
+            || !d
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-:/".contains(c))
+            || policy.allowed_tools.contains(d)
+    }) {
+        return Err("decoy_tools must be non-empty names that are not in allowed_tools".into());
+    }
     Ok(LoadedPolicy {
         policy,
         tool_pins: pf.tool_pins,
+        decoy_tools: pf.decoy_tools,
     })
 }
 

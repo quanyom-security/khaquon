@@ -25,6 +25,7 @@
     "allow-save-vpc-url",
     "allow-import-entitlement",
     "allow-remove-entitlement",
-    "allow-export-evidence"
+    "allow-export-evidence",
+    "allow-preview-wrap"
   ]
 }

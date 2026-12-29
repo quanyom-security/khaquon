@@ -141,7 +141,7 @@ fn secret_regexes() -> &'static [(&'static str, Regex)] {
     })
 }
 
-fn is_mcp_config_path(rel: &str) -> bool {
+pub(crate) fn is_mcp_config_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
     matches!(
@@ -369,11 +369,30 @@ fn env_key_hint_regex() -> Option<&'static Regex> {
     .as_ref()
 }
 
+/// A setting that only names how to authenticate, such as `AUTH_MODE=oauth`. Both the
+/// name and the value must look like one, so a real value is still reported.
+fn is_auth_setting(key: &str, value: &str) -> bool {
+    const NAMES: [&str; 5] = ["_mode", "_type", "_method", "_enabled", "_required"];
+    const WORDS: [&str; 14] = [
+        "none", "oauth", "oauth2", "oidc", "saml", "jwt", "basic", "bearer", "apikey", "api_key",
+        "true", "false", "enabled", "disabled",
+    ];
+    let key = key.trim().to_ascii_lowercase();
+    let value = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    NAMES.iter().any(|n| key.ends_with(n)) && WORDS.contains(&value.as_str())
+}
+
 fn scan_secrets_in_env(rel: &str, content: &str, findings: &mut Vec<Finding>) {
     let key_hint = env_key_hint_regex();
     for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed
+            .split_once('=')
+            .is_some_and(|(k, v)| is_auth_setting(k, v))
+        {
             continue;
         }
         let mut hit = false;
@@ -641,6 +660,40 @@ fn launch_line(cfg: &Value) -> String {
     parts.join(" ")
 }
 
+/// A server behind `caplane-proxy` is judged by the command it really runs.
+fn unwrapped(cfg: &Value) -> Value {
+    let mut current = unwrap_once(cfg);
+    // Arguments shrink on every step, so this ends.
+    loop {
+        let next = unwrap_once(&current);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+}
+
+fn unwrap_once(cfg: &Value) -> Value {
+    let proxy = cfg.get("command").and_then(Value::as_str).is_some_and(|c| {
+        Path::new(c)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("caplane-proxy"))
+    });
+    let inner = cfg.get("args").and_then(Value::as_array).and_then(|args| {
+        let start = args.iter().position(|a| a == "--")?;
+        args.get(start + 1..)?.split_first()
+    });
+    match inner {
+        Some((program, rest)) if proxy => {
+            let mut cfg = cfg.clone();
+            cfg["command"] = program.clone();
+            cfg["args"] = Value::Array(rest.to_vec());
+            cfg
+        }
+        _ => cfg.clone(),
+    }
+}
+
 fn scan_mcp_config(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Finding>) {
     if let Err(err) = check_json_depth_bounded(raw, max_depth) {
         findings.push(Finding {
@@ -678,13 +731,10 @@ fn scan_mcp_config(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Fi
         }
     };
 
-    let servers_obj = val
-        .get("mcpServers")
-        .or_else(|| val.get("servers"))
-        .and_then(|v| v.as_object());
-    let Some(servers) = servers_obj else {
-        return;
-    };
+    let servers = ["mcpServers", "servers"]
+        .into_iter()
+        .filter_map(|k| val.get(k).and_then(|v| v.as_object()))
+        .flatten();
 
     for (server_name, cfg) in servers {
         if download_and_run_regex().is_some_and(|re| re.is_match(&launch_line(cfg))) {
@@ -704,6 +754,7 @@ fn scan_mcp_config(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Fi
                 remediation: "Install the server from a pinned, checksum-verified release and launch that binary directly.".into(),
             });
         }
+        let cfg = &unwrapped(cfg);
         if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
             if cmd.ends_with('.') || cmd.ends_with(' ') {
                 findings.push(Finding {
@@ -791,7 +842,11 @@ fn scan_mcp_config(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Fi
                 let Some(val) = v.as_str() else {
                     continue;
                 };
-                if val.is_empty() || val.starts_with("${") || val.starts_with("$") {
+                if val.is_empty()
+                    || val.starts_with("${")
+                    || val.starts_with("$")
+                    || is_auth_setting(k, val)
+                {
                     continue;
                 }
                 let kl = k.to_ascii_lowercase();
@@ -835,7 +890,7 @@ fn scan_package_json(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<
         });
         return;
     }
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
         return;
     };
     if let Some(scripts) = val.get("scripts").and_then(|v| v.as_object()) {
@@ -880,7 +935,7 @@ fn scan_package_lock(
         });
         return 0;
     }
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
         return 0;
     };
     let mut adv_hits = 0usize;
@@ -1107,6 +1162,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport> {
     let mut files_scanned = 0usize;
     let mut advisory_matches = 0usize;
     let mut truncated = false;
+    let mut shadow = crate::shadow::ShadowIndex::default();
 
     for file in &files {
         if findings.len() >= MAX_FINDINGS {
@@ -1149,6 +1205,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport> {
             scan_secrets_in_env(&rel, &content, &mut findings);
         } else if is_mcp_config_path(&rel) {
             scan_mcp_config(&rel, &content, opts.max_json_depth, &mut findings);
+            if check_json_depth_bounded(&content, opts.max_json_depth).is_ok() {
+                shadow.add(&rel, &content);
+            }
             scan_generic_hints(&rel, &content, &mut findings);
         } else if base == "package-lock.json" {
             advisory_matches += scan_package_lock(
@@ -1173,6 +1232,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport> {
             scan_generic_hints(&rel, &content, &mut findings);
         }
     }
+    findings.extend(shadow.findings());
     if truncated {
         findings.truncate(MAX_FINDINGS);
         findings.push(Finding {
@@ -1246,7 +1306,12 @@ fn percent_encode_uri_path(path: &str) -> String {
 
 pub fn render_sarif(report: &ScanReport) -> Result<String> {
     let mut rule_map: BTreeMap<String, (&str, &str, &str)> = BTreeMap::new();
+    let mut rule_tags: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
     for f in &report.findings {
+        rule_tags
+            .entry(f.rule_id.clone())
+            .or_default()
+            .extend(f.owasp_mcp.iter().chain(&f.owasp_asi).cloned());
         rule_map.entry(f.rule_id.clone()).or_insert((
             &f.title,
             &f.remediation,
@@ -1256,7 +1321,9 @@ pub fn render_sarif(report: &ScanReport) -> Result<String> {
     let rules: Vec<Value> = rule_map
         .into_iter()
         .map(|(id, (title, rem, level))| {
+            let tags = rule_tags.get(&id).cloned().unwrap_or_default();
             json!({
+                "properties": { "tags": tags },
                 "id": id,
                 "shortDescription": { "text": title },
                 "help": { "text": rem },

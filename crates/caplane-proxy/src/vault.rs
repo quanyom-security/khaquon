@@ -105,7 +105,9 @@ fn runtime_env_keys() -> &'static [&'static str] {
 }
 
 /// Externalized secretless credential vault proxy.
-/// Secrets are kept in zeroized memory and NEVER placed in child process environments.
+/// Secrets held by the vault are kept in zeroized memory and never placed in child
+/// environments. The one exception to secret stripping is a variable the operator
+/// names with `--pass-env` (see `forward_named`).
 #[derive(Default)]
 pub struct SecretlessVault {
     egress_headers: BTreeMap<String, Vec<(String, Zeroizing<String>)>>,
@@ -197,6 +199,50 @@ impl SecretlessVault {
         }
         cmd
     }
+
+    /// Forward variables an operator named one by one (`--pass-env`), as the server
+    /// got them before it was wrapped. Loader and interpreter injection variables
+    /// and Khaquon's own signing key are still refused.
+    /// True for variables `--pass-env` will not forward.
+    pub fn refuses_pass_env(name: &str) -> bool {
+        let upper = name.to_ascii_uppercase();
+        is_injection_key(&upper) || upper.starts_with("KHAQUON_")
+    }
+
+    pub fn forward_named(cmd: &mut Command, names: &[&str]) -> std::result::Result<(), String> {
+        for name in names {
+            if Self::refuses_pass_env(name) {
+                return Err(format!("--pass-env {name:?} is not allowed"));
+            }
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_injection_key(upper: &str) -> bool {
+    matches!(
+        upper,
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "NODE_OPTIONS"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "JAVA_TOOL_OPTIONS"
+            | "BASH_ENV"
+            | "ENV"
+            | "IFS"
+            | "GIT_SSH_COMMAND"
+            | "PATH"
+            | "COMSPEC"
+    )
 }
 
 /// Resolve a bare name such as `npx` to `npx.exe`, `npx.cmd` or `npx.bat` on `PATH`.

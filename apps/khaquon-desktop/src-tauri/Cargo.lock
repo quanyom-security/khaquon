@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "thiserror 1.0.69",
  "unicode-normalization",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-proxy"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "caplane-core",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-receipts"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "caplane-core",
  "ed25519-dalek",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "caplane-scan"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "caplane-core",
  "caplane-receipts",
@@ -425,6 +425,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 1.0.69",
  "walkdir",
 ]
@@ -1932,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "khaquon-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "caplane-proxy",
  "caplane-receipts",
@@ -1949,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "khaquon-desktop-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "caplane-core",

@@ -10,25 +10,31 @@ use caplane_proxy::proxy::{
 use caplane_proxy::server::{serve, ServerHooks};
 use caplane_proxy::telemetry::ReceiptLedger;
 use caplane_proxy::vault::SecretlessVault;
+use caplane_proxy::wrap::{wrap_config, WrapOptions};
 use caplane_receipts::Keypair;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn usage() -> &'static str {
     "Khaquon Standalone MCP Security Proxy (`caplane-proxy`)\n\
 \n\
 Usage:\n\
   caplane-proxy --stdio [--policy <path>] [--receipt-log <path>] [--mode shadow|enforce|lockdown] -- <upstream_cmd> [args...]\n\
+  caplane-proxy wrap-config <mcp.json> --policy <path> [--mode shadow|enforce] [--apply]\n\
+  caplane-proxy wrap-config <mcp.json> --unwrap [--apply]\n\
   caplane-proxy --http-listen 127.0.0.1:<port> --upstream <http_url> [--policy <path>] [--receipt-log <path>] [--mode shadow|enforce|lockdown] [--allow-non-loopback] [--allowed-host <hostname>]... [--allowed-origin <scheme://host[:port]>]...\n\
 \n\
 Options:\n\
-  --policy <path>        JSON policy file (version=1, allowed_tools, tool_effects, tool_pins, denied_arg_strings)\n\
+  --pass-env <NAME>      Repeatable, --stdio only. Forward this variable, secrets included, to the upstream\n\
+  --policy <path>        JSON policy file (version=1, allowed_tools, tool_effects, tool_pins, decoy_tools, denied_arg_strings)\n\
   --receipt-log <path>   Append-only Ed25519 hash-chained ReceiptV2 JSONL file\n\
   --mode <mode>          shadow | enforce (default) | lockdown\n\
   --signing-key-hex <64> Optional 32-byte Ed25519 seed hex (or env KHAQUON_SIGNING_KEY_HEX)\n\
@@ -77,8 +83,10 @@ fn parse_allowed_host(raw: &str) -> std::result::Result<String, String> {
     Ok(host)
 }
 
-fn load_policy(path: &Path) -> std::result::Result<(Policy, BTreeMap<String, String>), String> {
-    caplane_proxy::policy_file::load_policy(path).map(|loaded| (loaded.policy, loaded.tool_pins))
+type CliPolicy = (Policy, BTreeMap<String, String>, BTreeSet<String>);
+
+fn load_policy(path: &Path) -> std::result::Result<CliPolicy, String> {
+    caplane_proxy::policy_file::load_policy(path).map(|l| (l.policy, l.tool_pins, l.decoy_tools))
 }
 
 fn now_unix_ms() -> u64 {
@@ -90,10 +98,180 @@ fn now_unix_ms() -> u64 {
 
 /// Subprocess stdio upstream spawned with `SecretlessVault::build_sanitized_command`.
 struct SubprocessStdioUpstream {
-    inner: Mutex<(
-        std::process::ChildStdin,
-        BufReader<std::process::ChildStdout>,
-    )>,
+    inner: Mutex<StdioPipe>,
+}
+
+struct StdioPipe {
+    child: std::process::Child,
+    /// Set when the upstream stops answering. It is stopped and takes no more
+    /// requests, and the writer thread drops whatever is still queued.
+    broken: Arc<AtomicBool>,
+    stdin: SyncSender<Vec<u8>>,
+    lines: Receiver<std::io::Result<Vec<u8>>>,
+    next_id: u64,
+    initialized: bool,
+}
+
+/// Time allowed for the reply to one request.
+const UPSTREAM_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Read lines on their own thread, so a silent upstream can be timed out.
+fn read_lines(stdout: std::process::ChildStdout) -> Receiver<std::io::Result<Vec<u8>>> {
+    let (send, receive) = sync_channel(16);
+    std::thread::spawn(move || {
+        let mut stdout = BufReader::new(stdout);
+        loop {
+            let read = next_line(&mut stdout);
+            let done = !matches!(&read, Ok(line) if !line.is_empty());
+            if send.send(read).is_err() || done {
+                break;
+            }
+        }
+    });
+    receive
+}
+
+/// One line, at most `MAX_BODY_BYTES + 1` bytes of it. The rest of a longer line is
+/// thrown away here, so it cannot be mistaken for later replies. Empty at the end.
+fn next_line(input: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    (&mut *input)
+        .take((MAX_BODY_BYTES + 1) as u64)
+        .read_until(b'\n', &mut line)?;
+    if line.len() > MAX_BODY_BYTES && !line.ends_with(b"\n") {
+        loop {
+            let chunk = input.fill_buf()?;
+            let (used, ended) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(at) => (at + 1, true),
+                None => (chunk.len(), chunk.is_empty()),
+            };
+            input.consume(used);
+            if ended {
+                break;
+            }
+        }
+    }
+    Ok(line)
+}
+
+/// Time allowed for `initialize`, which may include a first-run package download.
+const STARTUP_DEADLINE: Duration = Duration::from_secs(120);
+
+/// Write on a separate thread, so an upstream that stops reading cannot hang the proxy.
+fn write_lines(
+    mut stdin: std::process::ChildStdin,
+    broken: Arc<AtomicBool>,
+) -> SyncSender<Vec<u8>> {
+    let (send, receive) = sync_channel::<Vec<u8>>(4);
+    std::thread::spawn(move || {
+        for line in receive {
+            if broken.load(Ordering::SeqCst) {
+                break;
+            }
+            if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    send
+}
+
+/// Stop the upstream and everything it started. On Windows a `.cmd` shim such as
+/// `npx` leaves the real server running when only the shim is killed.
+fn stop_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let _ = std::process::Command::new(Path::new(&root).join("System32").join("taskkill.exe"))
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+/// Lines skipped while waiting for a reply (server notifications and requests).
+const MAX_SKIPPED_LINES: usize = 1_000;
+
+impl StdioPipe {
+    fn send(&mut self, message: &Value) -> Result<()> {
+        let mut line =
+            serde_json::to_vec(message).map_err(|e| ProxyError::Internal(e.to_string()))?;
+        line.push(b'\n');
+        if self.stdin.try_send(line).is_err() {
+            return Err(self.give_up("upstream is not reading requests"));
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(ProxyError::Internal(
+                "upstream stopped answering and was shut down; restart the proxy".into(),
+            ));
+        }
+        self.exchange(method, params, wait)
+    }
+
+    /// The upstream is stuck: what is queued or running must not happen later.
+    fn give_up(&mut self, why: &str) -> ProxyError {
+        self.broken.store(true, Ordering::SeqCst);
+        stop_tree(&mut self.child);
+        ProxyError::Internal(why.into())
+    }
+
+    fn exchange(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let deadline = Instant::now() + wait;
+        for _ in 0..MAX_SKIPPED_LINES {
+            let line = self
+                .lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let buf = match line {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(e)) => return Err(self.give_up(&format!("read upstream: {e}"))),
+                Err(_) => return Err(self.give_up("upstream timed out or closed")),
+            };
+            if buf.is_empty() {
+                return Err(ProxyError::Internal("upstream closed stdout".into()));
+            }
+            if buf.len() > MAX_BODY_BYTES {
+                return Err(ProxyError::Internal("upstream response too large".into()));
+            }
+            // Log output on stdout is skipped, not fatal. So is the rest of a
+            // line that was too long to read.
+            let Ok(reply) = serde_json::from_slice::<Value>(&buf) else {
+                continue;
+            };
+            if reply.get("method").is_none() && reply.get("id") == Some(&json!(id)) {
+                return Ok(reply);
+            }
+        }
+        Err(self.give_up("upstream sent no reply"))
+    }
+
+    /// MCP servers answer nothing useful before the initialize handshake.
+    fn initialize(&mut self) -> Result<()> {
+        if !self.initialized {
+            let reply = self.request(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "khaquon-proxy", "version": env!("CARGO_PKG_VERSION") }
+                }),
+                STARTUP_DEADLINE,
+            )?;
+            if reply.get("result").is_none() {
+                return Err(ProxyError::Internal("upstream refused initialize".into()));
+            }
+            self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
+            self.initialized = true;
+        }
+        Ok(())
+    }
 }
 
 fn format_spawn_error(prog: &str, err: &std::io::Error) -> String {
@@ -109,8 +287,9 @@ fn format_spawn_error(prog: &str, err: &std::io::Error) -> String {
 }
 
 impl SubprocessStdioUpstream {
-    fn spawn(prog: &str, args: &[String]) -> std::result::Result<Self, String> {
+    fn spawn(prog: &str, args: &[String], env: &[&str]) -> std::result::Result<Self, String> {
         let mut cmd = SecretlessVault::build_sanitized_command(prog, args, &[]);
+        SecretlessVault::forward_named(&mut cmd, env)?;
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -120,47 +299,40 @@ impl SubprocessStdioUpstream {
             .stdout
             .take()
             .ok_or("failed to open upstream stdout")?;
+        let broken = Arc::new(AtomicBool::new(false));
         Ok(Self {
-            inner: Mutex::new((stdin, BufReader::new(stdout))),
+            inner: Mutex::new(StdioPipe {
+                child,
+                broken: Arc::clone(&broken),
+                stdin: write_lines(stdin, broken),
+                lines: read_lines(stdout),
+                next_id: 0,
+                initialized: false,
+            }),
         })
+    }
+
+    fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let mut pipe = self
+            .inner
+            .lock()
+            .map_err(|_| ProxyError::Internal("upstream lock poisoned".into()))?;
+        pipe.initialize()?;
+        pipe.request(method, params, UPSTREAM_DEADLINE)
     }
 }
 
 impl McpUpstream for SubprocessStdioUpstream {
     fn call_tool(&self, tool: &str, canonical_args_json: &str) -> Result<Value> {
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": tool, "arguments": serde_json::from_str::<Value>(canonical_args_json).unwrap_or(Value::Null) }
-        });
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| ProxyError::Internal("upstream lock poisoned".into()))?;
-        let line = serde_json::to_string(&req).map_err(|e| ProxyError::Internal(e.to_string()))?;
-        guard
-            .0
-            .write_all(line.as_bytes())
-            .and_then(|_| guard.0.write_all(b"\n"))
-            .and_then(|_| guard.0.flush())
-            .map_err(|e| ProxyError::Internal(format!("write upstream: {e}")))?;
+        let arguments = serde_json::from_str::<Value>(canonical_args_json).unwrap_or(Value::Null);
+        self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        )
+    }
 
-        let mut buf = Vec::new();
-        let n = (&mut guard.1)
-            .take((MAX_BODY_BYTES + 1) as u64)
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| ProxyError::Internal(format!("read upstream: {e}")))?;
-        if n == 0 {
-            return Err(ProxyError::Internal("upstream closed stdout".into()));
-        }
-        if buf.len() > MAX_BODY_BYTES {
-            return Err(ProxyError::Internal("upstream response too large".into()));
-        }
-        let s = std::str::from_utf8(&buf)
-            .map_err(|_| ProxyError::Internal("invalid utf-8 from upstream".into()))?;
-        serde_json::from_str(s.trim())
-            .map_err(|e| ProxyError::Internal(format!("invalid upstream json: {e}")))
+    fn list_tools(&self) -> Result<Vec<Value>> {
+        caplane_proxy::mcp::collect_tools(|params| self.request("tools/list", params))
     }
 }
 
@@ -178,6 +350,93 @@ fn load_keypair(seed_hex: Option<String>) -> std::result::Result<Keypair, String
     }
 }
 
+/// `wrap-config`: a dry run unless `--apply` is given.
+fn cmd_wrap(args: &[String]) -> i32 {
+    let mut config: Option<PathBuf> = None;
+    let mut policy: Option<PathBuf> = None;
+    let mut mode = "enforce".to_string();
+    let (mut unwrap, mut apply) = (false, false);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--apply" => apply = true,
+            "--dry-run" => apply = false,
+            "--unwrap" => unwrap = true,
+            "--policy" => policy = rest.next().map(PathBuf::from),
+            "--mode" => mode = rest.next().cloned().unwrap_or_default(),
+            other if config.is_none() && !other.starts_with('-') => {
+                config = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("unknown option: {other}");
+                return 2;
+            }
+        }
+    }
+    let Some(config) = config else {
+        eprintln!("wrap-config needs the path of an MCP config file");
+        return 2;
+    };
+    if !matches!(mode.as_str(), "shadow" | "enforce") {
+        eprintln!("--mode must be shadow or enforce");
+        return 2;
+    }
+    let policy = match policy {
+        _ if unwrap => PathBuf::new(),
+        Some(p) => {
+            // A policy that will not load would break every wrapped server.
+            if let Err(e) = load_policy(&p) {
+                eprintln!("policy error: {e}");
+                return 2;
+            }
+            std::path::absolute(&p).unwrap_or(p)
+        }
+        None => {
+            eprintln!("wrap-config needs --policy <path>");
+            return 2;
+        }
+    };
+    let proxy = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("cannot find this executable: {e}");
+            return 2;
+        }
+    };
+    let options = WrapOptions {
+        proxy,
+        policy,
+        mode: mode.clone(),
+        unwrap,
+        apply,
+        backup_dir: None,
+    };
+    match wrap_config(&config, &options) {
+        Ok(report) => {
+            for line in &report.lines {
+                println!("{line}");
+            }
+            match (&report.backup, apply) {
+                (Some(backup), _) => println!("written; original saved to {}", backup.display()),
+                (None, false) => println!("dry run: nothing written. Add --apply to write."),
+                (None, true) => println!("nothing to change"),
+            }
+            if !unwrap {
+                println!("wrapped servers receive their configured env variables, secrets included; only loader variables are refused.");
+                println!("wrapped servers keep no receipt log unless you add --receipt-log to their arguments.");
+            }
+            if !unwrap && mode == "enforce" {
+                println!("enforce mode lists only tools in allowed_tools with a tool_pins hash; use --mode shadow to observe first.");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("wrap-config: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.is_empty()
@@ -187,6 +446,11 @@ fn main() {
         return;
     }
 
+    if raw_args[0] == "wrap-config" {
+        std::process::exit(cmd_wrap(&raw_args[1..]));
+    }
+
+    let mut pass_env: Vec<String> = Vec::new();
     let mut stdio_mode = false;
     let mut http_listen: Option<String> = None;
     let mut upstream_url: Option<String> = None;
@@ -209,6 +473,14 @@ fn main() {
             "--stdio" => {
                 stdio_mode = true;
                 i += 1;
+            }
+            "--pass-env" => {
+                let Some(v) = raw_args.get(i + 1) else {
+                    eprintln!("missing value for --pass-env");
+                    std::process::exit(2);
+                };
+                pass_env.push(v.clone());
+                i += 2;
             }
             "--allow-non-loopback" => {
                 allow_non_loopback = true;
@@ -310,7 +582,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let (policy, tool_pins) = match &policy_path {
+    let (policy, tool_pins, decoy_tools) = match &policy_path {
         Some(p) => match load_policy(p) {
             Ok(res) => res,
             Err(e) => {
@@ -318,7 +590,7 @@ fn main() {
                 std::process::exit(2);
             }
         },
-        None => (Policy::default(), BTreeMap::new()),
+        None => (Policy::default(), BTreeMap::new(), BTreeSet::new()),
     };
 
     let signer = match load_keypair(signing_key_hex) {
@@ -339,6 +611,7 @@ fn main() {
     for (tool, sha_hex) in tool_pins {
         engine.pins.insert_hash(&tool, sha_hex);
     }
+    engine.decoy_tools = decoy_tools;
     for host in &allowed_hosts {
         // Hosts are allowed by name; browser Origin headers still must be
         // same-origin with the request Host (including port) or an explicitly
@@ -362,8 +635,9 @@ fn main() {
             eprintln!("--stdio requires `-- <upstream_cmd> [args...]`");
             std::process::exit(2);
         }
-        let upstream = match SubprocessStdioUpstream::spawn(&cmd_after_sep[0], &cmd_after_sep[1..])
-        {
+        let env: Vec<&str> = pass_env.iter().map(String::as_str).collect();
+        let spawned = SubprocessStdioUpstream::spawn(&cmd_after_sep[0], &cmd_after_sep[1..], &env);
+        let upstream = match spawned {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("{e}");
@@ -432,10 +706,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_policy, parse_allowed_host};
+    use super::{load_policy, next_line, parse_allowed_host, MAX_BODY_BYTES};
     use caplane_proxy::auth::normalize_exact_origin;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn an_oversized_line_is_one_line_not_several() {
+        let mut data = vec![b'x'; 5 * MAX_BODY_BYTES];
+        data.extend_from_slice(b"\n{\"id\":2}\n");
+        let mut input = std::io::BufReader::new(data.as_slice());
+        assert_eq!(next_line(&mut input).unwrap().len(), MAX_BODY_BYTES + 1);
+        assert_eq!(next_line(&mut input).unwrap(), b"{\"id\":2}\n");
+        assert!(next_line(&mut input).unwrap().is_empty());
+    }
 
     #[test]
     fn allowed_origin_requires_exact_scheme_host_port_without_extras() {
@@ -501,7 +785,7 @@ mod tests {
         );
         let res = load_policy(&path);
         let _ = std::fs::remove_file(&path);
-        let (policy, _) = res.expect("empty egress_allowlist should be allowed");
+        let (policy, _, _) = res.expect("empty egress_allowlist should be allowed");
         assert_eq!(policy.allowed_tools, vec!["read_file"]);
     }
 

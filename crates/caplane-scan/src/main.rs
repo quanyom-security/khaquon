@@ -28,6 +28,8 @@ Usage:\n\
                            [--exclude-tests-docs] [--strict-unicode] [--output <file>]\n\
                            [--online-osv]\n\
   caplane-scan cbom <path> [--format json|terminal] [--output <file>]\n\
+  caplane-scan git-diff [<repo>] [--staged | --stdin] [--fail-on <severity>]\n\
+  caplane-scan report <path> --out <dir> [--receipts <log> --session <id> --pubkey <hex>] [--redteam <json>]\n\
   caplane-scan verify-skill <file> [--format terminal|json] [--output <file>]\n\
   caplane-scan verify-receipts <receipts.jsonl> [--v2] [--pubkey <hex>] [--genesis <str>]\n\
                                [--checkpoint <file>] [--trust-bundle <file>] [--session <id>]\n\
@@ -418,6 +420,55 @@ fn cmd_verify_receipts(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+/// `git-diff [<repo>] [--staged | --stdin] [--fail-on <severity>]`
+fn cmd_git_diff(args: &[String]) -> Result<i32> {
+    let (mut repo, mut staged, mut stdin) = (None, false, false);
+    let mut fail_on = "high".to_string();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--staged" => staged = true,
+            "--stdin" => stdin = true,
+            "--fail-on" => fail_on = rest.next().cloned().unwrap_or_default(),
+            other if repo.is_none() && !other.starts_with('-') => repo = Some(other.to_string()),
+            other => return Err(ScanError::Usage(format!("unknown option: {other}"))),
+        }
+    }
+    let threshold = match fail_on.as_str() {
+        "low" => Severity::Low,
+        "medium" => Severity::Medium,
+        "high" => Severity::High,
+        "critical" => Severity::Critical,
+        _ => return Err(ScanError::Usage("invalid --fail-on".into())),
+    };
+    let report = if stdin {
+        let mut diff = String::new();
+        std::io::Read::read_to_string(
+            &mut std::io::Read::take(std::io::stdin(), (8 << 20) + 1),
+            &mut diff,
+        )
+        .map_err(|e| ScanError::Io(e.to_string()))?;
+        if diff.len() > 8 << 20 {
+            return Err(ScanError::Usage("diff on stdin exceeds 8 MiB".into()));
+        }
+        caplane_scan::gitdiff::scan_diff_text(&diff)?
+    } else {
+        let repo = repo.unwrap_or_else(|| ".".into());
+        caplane_scan::gitdiff::scan_repo(Path::new(&repo), staged)?
+    };
+    for f in &report.findings {
+        println!(
+            "[{:?}] {} {}:{} {}",
+            f.severity, f.rule_id, f.file, f.line, f.title
+        );
+    }
+    for reason in &report.skipped_reasons {
+        println!("NOT checked: {reason}");
+    }
+    println!("{} finding(s) in the change", report.findings.len());
+    Ok(i32::from(report.has_at_or_above(threshold)))
+}
+
 fn dispatch(raw: &[String]) -> Result<i32> {
     if raw.is_empty() || (raw.len() == 1 && (raw[0] == "--help" || raw[0] == "-h")) {
         print!("{}", usage());
@@ -426,6 +477,8 @@ fn dispatch(raw: &[String]) -> Result<i32> {
     match raw[0].as_str() {
         "scan" => cmd_scan(&raw[1..]),
         "cbom" => cmd_cbom(&raw[1..]),
+        "git-diff" => cmd_git_diff(&raw[1..]),
+        "report" => caplane_scan::report::run_cli(&raw[1..]),
         "verify-skill" => cmd_verify_skill(&raw[1..]),
         "verify-receipts" => cmd_verify_receipts(&raw[1..]),
         "pqc-status" => {

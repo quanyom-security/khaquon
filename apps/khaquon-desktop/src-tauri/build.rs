@@ -20,6 +20,7 @@ fn main() {
         "import_entitlement",
         "remove_entitlement",
         "export_evidence",
+        "preview_wrap",
     ]);
     let attributes = tauri_build::Attributes::new().app_manifest(manifest);
     if let Err(e) = tauri_build::try_build(attributes) {

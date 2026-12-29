@@ -28,7 +28,33 @@ pub fn export(
     )?;
     write_sarif(report, &dir.join("scan.sarif"))?;
     write_cbom(target, &dir.join("agent-cbom.cdx.json"))?;
-    write_text(&dir.join("redteam.json"), &to_json(&redteam)?)?;
+    let scorecard = serde_json::json!({ "scenarios": redteam.iter().map(|s| serde_json::json!({
+        "name": s.name, "mcp": s.mcp, "asi": s.asi,
+        "result": if s.passed { "PASS" } else { "FAIL" } })).collect::<Vec<_>>() });
+    let scorecard_path = dir.join("redteam.json");
+    write_text(&scorecard_path, &to_json(&scorecard)?)?;
+    let mut dossier = caplane_scan::report::build_from_scan(
+        report,
+        target,
+        &caplane_scan::report::ReportInput {
+            receipts: None,
+            redteam: Some(scorecard_path),
+            generated_unix_ms: now,
+        },
+    )
+    .map_err(invalid)?;
+    if let Some(r) = receipts {
+        // The log was verified on the Receipts screen.
+        dossier["receiptVerification"] = serde_json::json!({
+            "verified": r.rc == 0,
+            "error": r.message,
+            "receipts": r.sessions.iter().map(|s| s.receipts as u64).sum::<u64>(),
+            "session": r.sessions.iter().map(|s| s.session_id.clone()).collect::<Vec<_>>().join(", "),
+            "terminalEventHash": format!("not recorded; log SHA-256 {}", r.log_sha256),
+            "publicKey": "checked earlier in the app, not while writing this file",
+        });
+    }
+    caplane_scan::report::write(&dossier, &dir).map_err(invalid)?;
     write_text(
         &dir.join("pqc-status.json"),
         &to_json(&describe_pqc_status())?,

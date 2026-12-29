@@ -4,8 +4,11 @@ use crate::adapters::{ProxyError, Result};
 use crate::proxy::{McpUpstream, MAX_BODY_BYTES};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+const UPSTREAM_DEADLINE: Duration = Duration::from_secs(10);
+const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 
 /// Bounded HTTP/1.1 upstream forwarding client (`http://host:port/path`).
 pub struct HttpUpstream {
@@ -98,19 +101,44 @@ impl HttpUpstream {
     }
 }
 
+/// Try every address the name resolves to (`localhost` is often `::1` first).
+fn connect(address: &str, deadline: Instant) -> Result<TcpStream> {
+    let mut last = "did not resolve".to_string();
+    for candidate in address.to_socket_addrs().into_iter().flatten() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match TcpStream::connect_timeout(&candidate, left.min(CONNECT_DEADLINE)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(ProxyError::Internal(format!("connect upstream: {last}")))
+}
+
 impl McpUpstream for HttpUpstream {
     fn call_tool(&self, tool: &str, canonical_args_json: &str) -> Result<Value> {
         let args_val: Value = serde_json::from_str(canonical_args_json).unwrap_or(Value::Null);
+        self.rpc("tools/call", json!({ "name": tool, "arguments": args_val }))
+    }
+
+    fn list_tools(&self) -> Result<Vec<Value>> {
+        crate::mcp::collect_tools(|params| self.rpc("tools/list", params))
+    }
+}
+
+impl HttpUpstream {
+    fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         let body = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "tools/call",
-            "params": { "name": tool, "arguments": args_val }
+            "method": method,
+            "params": params
         }))
         .map_err(|e| ProxyError::Internal(e.to_string()))?;
 
-        let mut stream = TcpStream::connect(&self.connect_addr)
-            .map_err(|e| ProxyError::Internal(format!("connect upstream: {e}")))?;
+        let deadline = Instant::now() + UPSTREAM_DEADLINE;
+        let mut stream = connect(&self.connect_addr, deadline)?;
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let req = format!(
@@ -125,20 +153,49 @@ impl McpUpstream for HttpUpstream {
             .and_then(|_| stream.flush())
             .map_err(|e| ProxyError::Internal(format!("send upstream: {e}")))?;
 
+        // A per-read timeout alone lets a slow upstream hold the engine for ever.
         let mut resp = Vec::new();
-        stream
-            .take((MAX_BODY_BYTES + 16_384) as u64)
-            .read_to_end(&mut resp)
-            .map_err(|e| ProxyError::Internal(format!("read upstream: {e}")))?;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| ProxyError::Internal("upstream timed out".into()))?;
+            let _ = stream.set_read_timeout(Some(left));
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|e| ProxyError::Internal(format!("read upstream: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            resp.extend_from_slice(&chunk[..n]);
+            if resp.len() > MAX_BODY_BYTES + 16_384 {
+                return Err(ProxyError::Internal("upstream response too large".into()));
+            }
+        }
         let text = std::str::from_utf8(&resp)
             .map_err(|_| ProxyError::Internal("invalid utf-8 from upstream".into()))?;
+        if !text
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|s| s.starts_with('2'))
+        {
+            return Err(ProxyError::Internal(
+                "upstream returned an error status".into(),
+            ));
+        }
         let Some((_hdrs, resp_body)) = text.split_once("\r\n\r\n") else {
             return Err(ProxyError::Internal(
                 "malformed upstream http response".into(),
             ));
         };
-        serde_json::from_str(resp_body.trim())
-            .map_err(|e| ProxyError::Internal(format!("upstream json error: {e}")))
+        let reply: Value = serde_json::from_str(resp_body.trim())
+            .map_err(|e| ProxyError::Internal(format!("upstream json error: {e}")))?;
+        // Every request is sent as id 1; another id answers something else.
+        if reply.get("id").is_some_and(|id| !id.is_null() && *id != 1) {
+            return Err(ProxyError::Internal("upstream reply id mismatch".into()));
+        }
+        Ok(reply)
     }
 }
 

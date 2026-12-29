@@ -4,6 +4,7 @@ use caplane_receipts::v2::{
 };
 use caplane_receipts::Keypair;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +33,9 @@ pub struct SiemEvent {
     pub reason: String,
     pub receipt_event_hash: String,
 }
+
+/// Arguments are inlined only up to this payload size.
+const MAX_INLINE_PAYLOAD: usize = 32 * 1024;
 
 /// Live ReceiptV2 hash-chaining ledger with SIEM JSONL and checkpoint export.
 pub struct ReceiptLedger {
@@ -81,15 +85,25 @@ impl ReceiptLedger {
             .cloned()
             .unwrap_or_else(|| "GENESIS".into());
         let seq = self.seq_by_session.get(session_id).copied().unwrap_or(0) + 1;
-        let payload = serde_json::json!({
+        let mut body = serde_json::json!({
             "agent": agent_id,
             "args": canonical_args_json,
             "decision": decision,
             "mode": mode,
             "reason": reason,
             "tool": tool,
-        })
-        .to_string();
+        });
+        let mut payload = body.to_string();
+        // A receipt has a size limit below the proxy's request limit. A call must
+        // never go unrecorded, so large arguments are recorded by their digest.
+        if payload.len() > MAX_INLINE_PAYLOAD {
+            // Separate fields, so a caller's arguments cannot imitate the digest.
+            body["args"] = serde_json::Value::Null;
+            body["args_sha256"] =
+                hex::encode(Sha256::digest(canonical_args_json.as_bytes())).into();
+            body["args_bytes"] = canonical_args_json.len().into();
+            payload = body.to_string();
+        }
         let receipt = issue_receipt_v2(
             &self.signer,
             &self.key_id,

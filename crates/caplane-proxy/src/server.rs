@@ -1,7 +1,7 @@
 //! Stoppable accept loop for the Streamable HTTP proxy.
 
 use crate::adapters::{ProxyError, Result};
-use crate::proxy::{handle_http_connection, McpUpstream, ProxyEngine};
+use crate::proxy::{handle_connection, McpUpstream, Outside, ProxyEngine};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,16 @@ pub fn serve(
     let io = |e: std::io::Error| ProxyError::Internal(format!("start listener: {e}"));
     let local_addr = listener.local_addr().map_err(io)?;
     listener.set_nonblocking(true).map_err(io)?;
+    // Read once, before serving: configure the guard before calling `serve`.
+    let outside = engine
+        .lock()
+        .map_err(|_| ProxyError::Internal("start listener: lock poisoned".into()))?
+        .host_origin_guard
+        .clone();
+    let outside = Arc::new(Outside {
+        guard: outside,
+        waiting: AtomicUsize::new(0),
+    });
     let stop = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicUsize::new(0));
     let (stop_flag, slots) = (Arc::clone(&stop), Arc::clone(&active));
@@ -68,11 +78,16 @@ pub fn serve(
                 let engine = Arc::clone(&engine);
                 let upstream = Arc::clone(&upstream);
                 let after = Arc::clone(&hooks.after_request);
+                let outside = Arc::clone(&outside);
                 // A failed spawn drops the closure, releasing the slot and socket.
                 let _ = std::thread::Builder::new().spawn(move || {
                     let _slot = slot;
-                    handle_http_connection(stream, &engine, &upstream);
-                    after(&engine);
+                    // The hook locks the engine. A request that never ran it must not
+                    // wait behind a stuck call; that call's own hook catches up.
+                    let ran = handle_connection(stream, &engine, &upstream, Some(&outside));
+                    if ran || engine.try_lock().is_ok() {
+                        after(&engine);
+                    }
                 });
             }
         })

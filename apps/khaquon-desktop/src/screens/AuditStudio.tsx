@@ -90,7 +90,8 @@ export function AuditStudio(props: { target: string | null }) {
                 <li key={i}>
                   <Badge tone={TONE[f.severity]}>{f.severity}</Badge>
                   <div>
-                    <strong>{f.title}</strong> <code>{f.rule_id}</code>
+                    <strong>{f.title}</strong> <code>{f.rule_id}</code>{' '}
+                    <span className="hint">{[...f.owasp_mcp, ...f.owasp_asi].join(' · ')}</span>
                     <div className="path">{f.file}:{f.line}</div>
                     <p>{f.message}</p>
                     <p className="hint">Fix: {f.remediation}</p>

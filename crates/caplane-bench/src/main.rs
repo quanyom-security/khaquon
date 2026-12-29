@@ -24,6 +24,14 @@ impl McpUpstream for MockUpstream {
     ) -> caplane_proxy::adapters::Result<Value> {
         Ok(json!({ "ok": true, "tool": tool }))
     }
+
+    /// Answered in process: the figures include the pin check, not a network trip
+    /// to a real server for its tool list.
+    fn list_tools(&self) -> caplane_proxy::adapters::Result<Vec<Value>> {
+        Ok(vec![
+            json!({ "name": "db.query", "inputSchema": { "type": "object" } }),
+        ])
+    }
 }
 
 fn pct(sorted_us: &[u128], p: f64) -> u128 {
@@ -71,6 +79,7 @@ fn main() {
     eng.pins.pin("db.query", r#"{"type":"object"}"#);
     eng.controls.max_calls_per_window = iters * 2 + 100;
     eng.controls.max_identical_calls = iters * 2 + 100;
+    eng.max_checks_per_minute = iters * 2 + 100;
 
     // 1. Direct end-to-end pipeline benchmark (canonicalize + typed SQL guard + Gate + Ed25519 V2 receipt sign)
     let up = MockUpstream;

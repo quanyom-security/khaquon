@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+default-run = "caplane-scan"
 description = "Khaquon offline-first static security scanner, CycloneDX 1.7 CBOM generator, skill verifier, and receipt verifier CLI."
 
 [lints]
@@ -12,6 +13,10 @@ workspace = true
 [[bin]]
 name = "caplane-scan"
 path = "src/main.rs"
+
+[[bin]]
+name = "caplane-report"
+path = "src/bin/caplane-report.rs"
 
 [dependencies]
 caplane-core = { path = "../caplane-core" }
@@ -23,6 +28,6 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 regex = "1"
 walkdir = "2"
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"

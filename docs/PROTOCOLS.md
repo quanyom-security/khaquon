@@ -20,9 +20,42 @@ Two transports are supported:
 ### MCP Protocol Version
 
 - Targeted protocol revision: `2026-07-28` (stateless MCP stdio + Streamable HTTP surface implemented in this workspace).
-- Methods implemented: `initialize` and `tools/call`. Any other method, including `tools/list`, returns `-32601 method not found`.
-- `tools/call` params must use the Khaquon envelope (`agent_id`, `session_id`, `tool`, `schema_json`, `args_json`), not the standard MCP `{name, arguments}` shape. A client or adapter has to send that envelope: unmodified MCP clients cannot use the proxy as a drop-in yet.
-- **Non-guarantee:** this is a local implementation, not a claim of conformance certification against any external MCP conformance suite.
+- Methods implemented: `initialize`, `ping`, `tools/list`, `tools/call` and `notifications/*` (answered with no body, `202` over HTTP). Resources, prompts, sampling and server-initiated streams are not proxied; `GET`/`DELETE /mcp` return `405`.
+- `tools/call` accepts both the standard MCP `{name, arguments}` shape and the Khaquon envelope (`agent_id`, `session_id`, `tool`, `schema_json`, `args_json`). Standard clients are recorded as agent `mcp-client`, with one session per proxy process, so a tripped circuit breaker lasts until the proxy restarts. They cannot supply approval tokens, so a step-up is returned as a refusal.
+- In `enforce` mode `tools/list` returns only tools that are in `allowed_tools` and match their `tool_pins` hash. For standard clients the hash covers the whole tool definition the upstream serves (name, description, schemas). A hidden tool's current hash is printed to stderr so it can be reviewed and pinned. The definition is read again before every call, and a name the upstream lists twice is refused. In `enforce` mode an envelope call is also checked against the current definition (whole, or its `inputSchema`) when the upstream returns a tool list; an upstream with no list is checked only against the schema the caller sends. Token and cost budgets do not apply to standard clients, which send no estimate.
+- `decoy_tools` in the policy are trap tools listed beside the real ones. A call to one is blocked in every mode, receipted as `deny_decoy`, never forwarded, and freezes the whole proxy: in `enforce` mode every later call is refused until restart, whatever session or agent it names.
+- Upstreams: a stdio server is given the MCP `initialize` handshake. An HTTP upstream must be stateless (no `Mcp-Session-Id`) and reply with plain JSON, not SSE. A client has 10 s to send its whole HTTP request, and a call waits at most 30 s for an earlier one before `503` (at most 16 wait; the rest are refused at once). A `503` call was not run and leaves no receipt. `/health` and Host/Origin refusals never wait. An upstream request is abandoned after 10 s over HTTP and 30 s over stdio (120 s for the first stdio `initialize`). A stdio upstream that times out is shut down with its child processes, and the proxy must be restarted. Calls are handled one at a time, so a slow upstream delays other clients of the same proxy.
+
+### Connecting Cursor or Claude Desktop (stdio)
+
+Add to `.cursor/mcp.json` or `claude_desktop_config.json`, with your own paths and a pinned server version:
+
+```json
+{
+  "mcpServers": {
+    "guarded-files": {
+      "command": "caplane-proxy",
+      "args": ["--stdio", "--policy", "C:\\khaquon\\policy.json", "--receipt-log", "C:\\khaquon\\receipts.jsonl",
+               "--", "npx", "-y", "@modelcontextprotocol/server-filesystem@<version>", "C:\\work"]
+    }
+  }
+}
+```
+
+The upstream is started with a cleared environment, so a server that reads an API key from its environment will not receive it. Path arguments are checked by the policy: `deny_path_traversal_and_absolute` (default `true`) refuses absolute paths.
+
+### Reply screening
+- Every upstream reply is stripped of terminal escape sequences, other control characters (except tab and newlines) and known invisible and bidi characters (joiners and emoji variation selectors stay, and are ignored when matching phrases) before it reaches the client. Definitions returned by `tools/list` are cleaned the same way.
+- A reply containing a known override phrase is quarantined: the client gets a refusal, and a `block_response` receipt records the SHA-256 and size of the reply, not its text. In `shadow` mode it is recorded and passed. This is phrase matching and can be evaded.
+
+### Pre-commit scan (`caplane-scan git-diff`)
+- Without flags it scans working-tree changes and untracked files (ignored files are not scanned); `--staged` scans the index. Binary files and submodules are listed as `NOT checked`. A file that is not UTF-8 text, or a config that is not strict JSON, is an error.
+- `--stdin` judges only what the diff contains, so it refuses edited configs, renames, quoted paths, word diffs, several commits touching one file, coloured, cut-off and non-diff input. Prefer `--staged` in hooks.
+
+### Wrapping existing client configs
+- `caplane-proxy wrap-config <mcp.json> --policy <p> [--mode shadow|enforce] [--apply]` puts the proxy in front of each stdio server. Without `--apply` it only reports. With it, the original is copied to `khaquon/backups` in your user data directory (not beside the config, because it may hold `env` secrets) and the file is replaced atomically (keys are re-sorted). `--unwrap --apply` restores the commands.
+- Options you add yourself, such as `--receipt-log`, survive a re-run. A server whose `env` names a variable the proxy will not forward (`PATH`, `NODE_OPTIONS`, `PYTHONPATH` and similar) is left unwrapped. `env` values stay in the config. Their names are passed with `--pass-env`, and those variables, secrets included, reach the upstream as before. Loader and interpreter injection variables are refused. Remote (`url`) servers and files with comments are not handled. Links are refused.
+- In `enforce` mode tools need `allowed_tools` and `tool_pins`; start with `--mode shadow` to observe.
 
 ### Tool Pinning & Approvals
 
@@ -31,6 +64,8 @@ Two transports are supported:
 - **Non-guarantee:** approval authenticity depends on operator key hygiene; there is no built-in HSM requirement.
 
 ### Receipts & Evidence
+
+- Arguments that would push a receipt payload past 32 KiB are recorded as `args_sha256` and `args_bytes` instead of inline.
 
 - `ReceiptV2` records are Ed25519-signed, hash-chained JSONL with checkpoints and Merkle roots bound to `total_leaves`.
 - `--receipt-log <path>` is append-only with `0o600` and `sync_all()` on Unix.

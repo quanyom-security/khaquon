@@ -86,7 +86,7 @@ export function Receipts({ overview, onChanged }: { overview: Overview; onChange
             })
           }
         >
-          Export evidence pack
+          Export Audit Bridge dossier
         </button>
         <NoticeBar notice={evidence.notice} />
       </Panel>

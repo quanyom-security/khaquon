@@ -6,7 +6,7 @@ Khaquon is designed to sit beside existing MCP clients, CI pipelines, SIEMs, and
 
 - **Stdio proxy:** wrap an existing MCP server command:
   `caplane-proxy --stdio -- <upstream_cmd> [args...]`
-  The upstream inherits only sanitized runtime environment keys; secrets stay in the proxy/`SecretlessVault` path, never in child environments.
+  The upstream inherits only sanitized runtime environment keys; vault secrets stay in the proxy/`SecretlessVault` path. A variable named with `--pass-env` (which `wrap-config` adds for each name in a server's `env` block) does reach the upstream, secrets included, so a wrapped server is not secretless.
 - **Loopback HTTP proxy:** point an MCP HTTP client at `http://127.0.0.1:<port>` while `caplane-proxy --http-listen 127.0.0.1:<port> --upstream <http_url>` enforces policy, approvals, and receipts.
 - **Modes:** `shadow` (observe + receipt), `enforce` (block policy violations), `lockdown` (deny by default; only explicitly allowed calls pass).
 - **Non-guarantee:** MCP client/server behavior varies; test against your pinned client and server versions.

@@ -49,6 +49,8 @@ export interface Finding {
   line: number;
   evidence: string;
   remediation: string;
+  owasp_mcp: string[];
+  owasp_asi: string[];
 }
 
 export interface AuditSummary {
@@ -87,6 +89,7 @@ export interface ProxyStatus {
   mode: Mode | null;
   receiptLog: string | null;
   auditedCalls: number;
+  quarantinedReplies: number;
 }
 
 export interface ProxyEvent {
@@ -104,6 +107,8 @@ export interface Scenario {
   name: string;
   passed: boolean;
   detail: string;
+  mcp: string;
+  asi: string;
 }
 
 export interface ReceiptVerdict {
@@ -138,6 +143,7 @@ export const api = {
   importEntitlement: () => invoke<Entitlement | null>('import_entitlement'),
   removeEntitlement: () => invoke<Entitlement>('remove_entitlement'),
   exportEvidence: () => invoke<string | null>('export_evidence'),
+  previewWrap: () => invoke<string[] | null>('preview_wrap'),
 };
 
 /** Subscribe to a backend event; returns the cleanup function. */

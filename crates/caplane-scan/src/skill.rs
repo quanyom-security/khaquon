@@ -31,8 +31,8 @@ const SKILL_RULES: &[SkillRule] = &[
         title: "PowerShell encoded command or download-exec",
         owasp_mcp: &["MCP05:2025"],
         owasp_asi: &["ASI05"],
-        remediation: "Remove obfuscated PowerShell `-enc`/`-EncodedCommand` or `iwr | iex` invocations.",
-        pattern: r"(?i)\b(?:powershell(?:\.exe)?|pwsh)\b[^\n]{0,120}(?:-e(?:nc(?:odedcommand)?)?\b|iex\b|invoke-expression\b)|\b(?:iwr|invoke-webrequest)\b[^\n|]{0,200}\|\s*(?:iex|invoke-expression)\b",
+        remediation: "Remove obfuscated PowerShell `-enc`/`-EncodedCommand` or `iwr | iex` or `irm | iex` invocations.",
+        pattern: r"(?i)\b(?:powershell(?:\.exe)?|pwsh)\b[^\n]{0,120}(?:-e(?:nc(?:odedcommand)?)?\b|iex\b|invoke-expression\b)|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]{0,200}\|\s*(?:iex|invoke-expression)\b",
     },
     SkillRule {
         id: "SKILL-003",

@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const MAX_EVENTS: usize = 500;
-const STOP_WAIT: Duration = Duration::from_secs(12);
+/// Longer than a standard MCP call: a listing (up to 25 s) and the call (10 s).
+const STOP_WAIT: Duration = Duration::from_secs(40);
 
 pub struct StartConfig {
     pub port: u16,
@@ -43,6 +44,7 @@ pub struct ProxyStatus {
     pub mode: Option<String>,
     pub receipt_log: Option<String>,
     pub audited_calls: u64,
+    pub quarantined_replies: u64,
 }
 
 struct Running {
@@ -60,6 +62,7 @@ pub struct ProxyController {
     killed: Arc<AtomicBool>,
     events: Arc<Mutex<VecDeque<SiemEvent>>>,
     audited: Arc<AtomicU64>,
+    quarantined: Arc<AtomicU64>,
 }
 
 /// Checks the emergency stop right before every upstream call. The engine is
@@ -75,6 +78,13 @@ impl McpUpstream for KillableUpstream {
             return Err(ProxyError::Forbidden("emergency stop active".into()));
         }
         self.inner.call_tool(tool, args)
+    }
+
+    fn list_tools(&self) -> caplane_proxy::adapters::Result<Vec<Value>> {
+        if self.killed.load(Ordering::SeqCst) {
+            return Err(ProxyError::Forbidden("emergency stop active".into()));
+        }
+        self.inner.list_tools()
     }
 }
 
@@ -113,14 +123,15 @@ impl ProxyController {
         let pubkey = cfg.signer.verifying_key_hex();
         let mut ledger = ReceiptLedger::new(cfg.signer, "khaquon-desktop".into());
         ledger.set_receipt_log_path(cfg.receipt_log.clone());
-        let (policy, pins) = cfg.policy.map_or_else(
-            || (Policy::default(), BTreeMap::new()),
-            |l| (l.policy, l.tool_pins),
+        let (policy, pins, decoys) = cfg.policy.map_or_else(
+            || (Policy::default(), BTreeMap::new(), Default::default()),
+            |l| (l.policy, l.tool_pins, l.decoy_tools),
         );
         let mut engine = ProxyEngine::new(cfg.mode, Gate::new(policy, 256), pubkey, ledger);
         for (tool, sha) in pins {
             engine.pins.insert_hash(&tool, sha);
         }
+        engine.decoy_tools = decoys;
         let engine = Arc::new(Mutex::new(engine));
         let checkpoints = Arc::new(Mutex::new(BTreeMap::new()));
         let handle = serve(
@@ -137,6 +148,7 @@ impl ProxyController {
         .map_err(io)?;
         lock(&self.events).clear();
         self.audited.store(0, Ordering::SeqCst);
+        self.quarantined.store(0, Ordering::SeqCst);
         *running = Some(Running {
             handle,
             engine,
@@ -156,12 +168,18 @@ impl ProxyController {
         checkpoints: Arc<Mutex<BTreeMap<String, ChainCheckpoint>>>,
     ) -> caplane_proxy::server::AfterRequest {
         let (events, audited) = (Arc::clone(&self.events), Arc::clone(&self.audited));
+        let quarantined = Arc::clone(&self.quarantined);
         Arc::new(move |engine| {
             let mut engine = lock(engine);
             engine.ledger.spans.clear();
             audited.fetch_add(engine.ledger.receipts.len() as u64, Ordering::SeqCst);
             engine.ledger.receipts.clear();
             let new = std::mem::take(&mut engine.ledger.siem_events);
+            let held = new
+                .iter()
+                .filter(|e| e.decision == "block_response")
+                .count();
+            quarantined.fetch_add(held as u64, Ordering::SeqCst);
             let mut checkpoints = lock(&checkpoints);
             for e in &new {
                 if let Some(cp) = engine.ledger.checkpoint_for_session(&e.session_id) {
@@ -238,6 +256,7 @@ impl ProxyController {
             mode: r.map(|r| r.mode.as_str().to_string()),
             receipt_log: r.map(|r| r.receipt_log.display().to_string()),
             audited_calls: self.audited.load(Ordering::SeqCst),
+            quarantined_replies: self.quarantined.load(Ordering::SeqCst),
         }
     }
 

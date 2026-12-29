@@ -5,6 +5,7 @@ use crate::state::AppState;
 use crate::tray;
 use caplane_proxy::proxy::ProxyMode;
 use caplane_proxy::telemetry::SiemEvent;
+use caplane_proxy::wrap::{wrap_config, WrapOptions};
 use caplane_receipts::pqc::{describe_pqc_status, PqcReadinessStatus};
 use caplane_scan::model::SkillReport;
 use khaquon_desktop_core::entitlement::{built_in_issuers, Entitlement};
@@ -338,6 +339,30 @@ pub fn import_entitlement(
 pub fn remove_entitlement(state: State<'_, AppState>) -> Reply<Entitlement> {
     state.remove_entitlement().map_err(text)?;
     Ok(state.entitlement())
+}
+
+/// Show what `caplane-proxy wrap-config` would change. Nothing is written.
+#[tauri::command(async)]
+pub fn preview_wrap(app: AppHandle) -> Reply<Option<Vec<String>>> {
+    let Some(config) = pick(
+        &app,
+        "Choose an MCP config such as mcp.json",
+        PickKind::File,
+    )?
+    else {
+        return Ok(None);
+    };
+    let options = WrapOptions {
+        proxy: PathBuf::from("caplane-proxy"),
+        policy: PathBuf::from("policy.json"),
+        mode: "enforce".into(),
+        unwrap: false,
+        apply: false,
+        backup_dir: None,
+    };
+    wrap_config(&config, &options)
+        .map(|report| Some(report.lines))
+        .map_err(text)
 }
 
 #[tauri::command(async)]

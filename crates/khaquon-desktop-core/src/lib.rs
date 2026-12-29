@@ -43,7 +43,7 @@ mod tests {
         let lf = super::PRICING_CONTRACT_JSON.replace("\r\n", "\n");
         assert_eq!(
             caplane_receipts::sha256_hex(lf.as_bytes()),
-            "0e4e94bd73db280b43b6efdb3bfc4adbb69934d2cea96edf9e00a3b9ec95fcce"
+            "dd0f677822f17f36b46795fac424da6d1abfd4a6ac22e77fe6cd007b580b86e7"
         );
     }
 }

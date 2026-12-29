@@ -234,7 +234,10 @@ impl CanonicalValue {
                     CanonicalValue::Object(map) => {
                         out.push('{');
                         stack.push(Emit::Text("}"));
-                        for (idx, (k, x)) in map.iter().enumerate().rev() {
+                        // RFC 8785 order: UTF-16 code units, not UTF-8 bytes.
+                        let mut entries: Vec<_> = map.iter().collect();
+                        entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                        for (idx, (k, x)) in entries.into_iter().enumerate().rev() {
                             stack.push(Emit::Value(x));
                             stack.push(Emit::Key(k));
                             if idx > 0 {
@@ -775,5 +778,22 @@ mod tests {
         assert!(rendered.starts_with("Array([Array(["));
         assert!(rendered.ends_with("])])"));
         assert_ne!(value, CanonicalValue::Null);
+    }
+}
+
+#[cfg(test)]
+mod key_order_tests {
+    use super::canonicalize_json_str;
+
+    /// RFC 8785 sorts keys by UTF-16 code units, so a supplementary character
+    /// (surrogates D800..DFFF) comes before U+E000..U+FFFF.
+    #[test]
+    fn object_keys_follow_utf16_order() {
+        let out = canonicalize_json_str("{\"\u{ff21}\":1,\"\u{10000}\":2,\"a\":3}")
+            .map(|v| v.to_canonical_json());
+        assert_eq!(
+            out.ok().as_deref(),
+            Some("{\"a\":3,\"\u{10000}\":2,\"\u{ff21}\":1}")
+        );
     }
 }

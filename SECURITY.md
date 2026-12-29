@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 Do **not** open public GitHub issues for suspected security vulnerabilities.
-Provide a minimal local reproduction, affected crate/version, impact assessment, and suggested fix through the maintainer's private security channel (configured before any public release).
+Provide a minimal local reproduction, affected crate/version, impact assessment, and suggested fix by email to security@quanyom.com.
 
 ## Scope & Non-Guarantees
 - All workspace crates enforce `unsafe_code = "forbid"`.

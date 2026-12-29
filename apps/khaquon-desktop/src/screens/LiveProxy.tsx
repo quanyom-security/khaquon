@@ -16,6 +16,8 @@ export function LiveProxy(props: { overview: Overview; visible: boolean; onStatu
   const [packName, setPackName] = useState('');
   const proxy = useAction();
   const policy = useAction();
+  const wrap = useAction();
+  const [wrapLines, setWrapLines] = useState<string[] | null>(null);
 
   const poll = useCallback(async () => {
     const snapshot = await api.proxySnapshot();
@@ -137,11 +139,40 @@ export function LiveProxy(props: { overview: Overview; visible: boolean; onStatu
             <dd className="path">{status.receiptLog}</dd>
             <dt>Audited calls this run</dt>
             <dd>{status.auditedCalls.toLocaleString()}</dd>
+            <dt>Quarantined replies</dt>
+            <dd>{status.quarantinedReplies.toLocaleString()}</dd>
           </dl>
         )}
         <p className="hint">
-          Clients must send Khaquon&rsquo;s own call format (see docs/PROTOCOLS.md). Standard MCP clients such as Cursor or
-          Claude Desktop cannot connect directly yet. Closing the window keeps a running proxy in the system tray.
+          Standard MCP clients can connect to the address above if the upstream is a stateless HTTP server. For stdio
+          servers, use <code>caplane-proxy wrap-config</code> (preview below). Closing the window keeps a running proxy in
+          the system tray.
+        </p>
+      </Panel>
+
+      <Panel title="Wrap an existing MCP config">
+        <p>See which servers in a Cursor or Claude Desktop config would run behind the proxy. Nothing is changed.</p>
+        <button
+          type="button"
+          disabled={wrap.busy}
+          onClick={() =>
+            wrap.run(async () => {
+              const lines = await api.previewWrap();
+              if (lines) setWrapLines(lines);
+            })
+          }
+        >
+          Preview a config
+        </button>
+        <NoticeBar notice={wrap.notice} />
+        {wrapLines && (
+          <ul className="plain">
+            {wrapLines.map((line) => <li key={line}><code>{line}</code></li>)}
+          </ul>
+        )}
+        <p className="hint">
+          To apply: <code>caplane-proxy wrap-config &lt;file&gt; --policy &lt;policy.json&gt; --apply</code>. A backup is
+          saved, and <code>--unwrap</code> reverses it.
         </p>
       </Panel>
 

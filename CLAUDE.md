@@ -11,7 +11,7 @@ Every feature, UI badge, API entitlement check, and Windows app screen MUST alig
 
 | Tier | Annual / Monthly Price | Status Badge | Exact Entitlements & Product Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Community OSS** | `$0 forever` | `SHIPPED · APACHE-2.0` | Full local CLI & Windows Desktop/Tray app, Rust engine, up to `3` shared policy packs locally, `caplane-scan` + CycloneDX 1.7 CBOM export, offline Ed25519 `ReceiptV2` verification (`rc=2` on tamper), local `caplane-proxy` (`<2 ms p95`), zero-upload grader, QYM-042 benchmark dataset (`CC BY 4.0`), `7/7` local red-team harness. **NEVER degrades on SaaS cancel or offline mode.** |
+| **Community OSS** | `$0 forever` | `SHIPPED · APACHE-2.0` | Full local CLI & Windows Desktop/Tray app, Rust engine, up to `3` shared policy packs locally, `caplane-scan` + CycloneDX 1.7 CBOM export, offline Ed25519 `ReceiptV2` verification (`rc=2` on tamper), local `caplane-proxy` (`<2 ms p95`), zero-upload grader, QYM-042 benchmark dataset (`CC BY 4.0`), `20`-scenario local red-team suite. **NEVER degrades on SaaS cancel or offline mode.** |
 | **Team PLG SaaS** | `$159–$319/mo` annual (`$199–$399/mo` monthly) | `BETA WAITLIST · PLANNED` | Triggered at **`>3` shared policy packs** OR **`>100,000` audited calls/mo**. Centralized policy distribution & drift alerts, CI SARIF dashboards & PR history, managed `SecretlessVault` connector templates, 90-day `ReceiptV2` vault, RBAC. Live MoR checkout enabled ONLY after entity/legal gates (`QYM-055`/`056`). |
 | **Red-Team + RAG Pro Add-On** | `+$119–$239/mo` annual (`+$149–$299/mo` monthly) | `PLANNED ADD-ON` | Requires Team PLG workspace. Continuous `Khaquon Strike v1` CI regression runs (25+ deterministic scenarios), retrieval chunk taint-tagging & provenance policies (`Khaquon RAG Shield`), scheduled prompt-mutation & confused-deputy suites. |
 | **Enterprise VPC** | `$18K–$54K ACV` | `CUSTOM · VPC ROADMAP` | Self-hosted Kubernetes/VPC deployment (`deploy/enterprise-vpc/`), founder-led architecture & deployment review, Audit Bridge (`$2.5K–$7.5K`) 100% creditable toward Year-1 VPC. Roadmap items (keep honestly labeled until verified): Okta/Entra SSO, Sentinel/QRadar/Splunk OTel, `SPIFFE`/mTLS CA, FIPS 204 `ML-DSA-65` + NIST KATs, SOC 2 Type II, bare-metal Firecracker KVM (`<50 ms p99`). |
@@ -49,9 +49,9 @@ When building or fixing features, make engineering decisions automatically using
 ### Rust & Windows Desktop Repo (`khaquon-public`):
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace` (baseline: `261/261`, including `khaquon-desktop-core`)
+3. `cargo test --workspace` (baseline: `309/309`, including `khaquon-desktop-core`)
 4. `cargo test -p caplane-sandbox --features wasm` (`4/4`)
-5. `python scripts/run_redteam_suite.py` (`7/7`)
+5. `python scripts/run_redteam_suite.py` (`20/20`)
 6. `cargo audit --no-yanked -D warnings`
 7. `gitleaks detect --no-git -s .`
 8. Windows installer check: `winget validate --manifest packaging/winget/DRAFT_ONLY_Quanyom.Khaquon.yaml` + LF `SHA256SUMS` check.

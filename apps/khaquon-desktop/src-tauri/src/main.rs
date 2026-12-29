@@ -38,6 +38,7 @@ fn main() {
             commands::import_entitlement,
             commands::remove_entitlement,
             commands::export_evidence,
+            commands::preview_wrap,
         ])
         .setup(|app| {
             app.manage(AppState::new(app.path().app_local_data_dir()?));

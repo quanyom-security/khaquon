@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-wrap"
+description = "Enables the preview_wrap command without any pre-configured scope."
+commands.allow = ["preview_wrap"]
+
+[[permission]]
+identifier = "deny-preview-wrap"
+description = "Denies the preview_wrap command without any pre-configured scope."
+commands.deny = ["preview_wrap"]

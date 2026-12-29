@@ -1,7 +1,7 @@
 # DRAFT ONLY — DO NOT AUTO-SUBMIT TO microsoft/winget-pkgs
 # Review publisher metadata, tag visibility (Public repo required), and SHA256 before submitting.
 PackageIdentifier: Quanyom.Khaquon
-PackageVersion: 0.2.1
+PackageVersion: 0.2.2
 PackageLocale: en-US
 Publisher: Quanyom
 PublisherUrl: https://quanyom.com
@@ -32,7 +32,8 @@ Installers:
         PortableCommandAlias: caplane-verify
       - RelativeFilePath: khaquon-windows-x86_64/caplane-bench.exe
         PortableCommandAlias: caplane-bench
-    InstallerUrl: https://github.com/quanyom-security/khaquon/releases/download/v0.2.1/khaquon-windows-x86_64.zip
-    InstallerSha256: b910c84ea7e2511c8d610c704efe761fa3c84cb67300d054111333598fa7ad1c
+    # PLACEHOLDER: v0.2.2 is not released. Replace the hash with the release's before any submission.
+    InstallerUrl: https://github.com/quanyom-security/khaquon/releases/download/v0.2.2/khaquon-windows-x86_64.zip
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
 ManifestType: singleton
 ManifestVersion: 1.6.0
