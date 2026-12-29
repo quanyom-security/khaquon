@@ -28,7 +28,9 @@ impl McpUpstream for Stuck {
 fn request(addr: SocketAddr, head: &str, body: &str) -> String {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(45))).unwrap();
-    write!(s, "{head} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    // Over its connection cap the proxy closes without reading, so sending can
+    // fail. That leaves an empty reply, which the assertions treat as dropped.
+    let _ = write!(s, "{head} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
     out
