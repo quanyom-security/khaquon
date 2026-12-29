@@ -603,6 +603,44 @@ fn scan_generic_hints(rel: &str, content: &str, findings: &mut Vec<Finding>) {
     }
 }
 
+/// Launch commands that download code and run it in the same step. This is a text match:
+/// a download saved to a file and run afterwards, or an encoded command, is not detected.
+fn download_and_run_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            "(?is)",
+            // curl URL | sh, also through `sudo`, a full path or another filter.
+            r"\b(?:curl|wget)\b.{0,400}?[^|]\|&?\s*(?:sudo\s+(?:-\S+\s+)*)?(?:/usr/bin/env\s+)?(?:[\w.~-]*/)*",
+            r#"(?:(?:ba|z|da|k|fi)?sh(?:\.exe)?(?:[\s"'`;&|)]|$)"#,
+            // An interpreter runs its input only when it has no script or module argument.
+            r#"|(?:python[\d.]*|node|perl|ruby|php)\s*(?:["'`;&|)]|$|-(?:[\s"']|$)))"#,
+            // bash <(curl URL), source <(curl URL)
+            r"|(?:sh|\bsource|\s\.)\s+(?:-\S+\s+)*<\(\s*(?:curl|wget)\b",
+            // sh -c "$(curl URL)", eval "$(curl URL)"
+            r#"|(?:\s-\w*c|\beval)\s+["']?\s*(?:\$\(|`)\s*(?:curl|wget)\b"#,
+            // iwr URL | iex, iex (irm URL)
+            r"|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|curl|wget)\b.{0,400}?[^|]\|\s*(?:iex|invoke-expression)\b",
+            r"|\b(?:iex|invoke-expression)\b.{0,200}?\b(?:iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|curl|wget)\b",
+        ))
+        .ok()
+    })
+    .as_ref()
+}
+
+/// A server's launch command and arguments as one line. `command` may be a string or a list.
+fn launch_line(cfg: &Value) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for key in ["command", "args"] {
+        match cfg.get(key) {
+            Some(Value::String(s)) => parts.push(s),
+            Some(Value::Array(list)) => parts.extend(list.iter().filter_map(Value::as_str)),
+            _ => {}
+        }
+    }
+    parts.join(" ")
+}
+
 fn scan_mcp_config(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Finding>) {
     if let Err(err) = check_json_depth_bounded(raw, max_depth) {
         findings.push(Finding {
@@ -649,6 +687,23 @@ fn scan_mcp_config(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Fi
     };
 
     for (server_name, cfg) in servers {
+        if download_and_run_regex().is_some_and(|re| re.is_match(&launch_line(cfg))) {
+            findings.push(Finding {
+                rule_id: "KHAQ-CMD-001".into(),
+                severity: Severity::Critical,
+                title: "MCP server command downloads and runs a remote script".into(),
+                message: format!(
+                    "Server '{server_name}' runs downloaded code without checking it first."
+                ),
+                file: rel.to_string(),
+                line: 1,
+                owasp_mcp: vec!["MCP04:2025".into(), "MCP05:2025".into()],
+                owasp_asi: vec!["ASI04".into(), "ASI05".into()],
+                // The command itself can hold credentials, so it is not repeated here.
+                evidence: format!("server={server_name}"),
+                remediation: "Install the server from a pinned, checksum-verified release and launch that binary directly.".into(),
+            });
+        }
         if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
             if cmd.ends_with('.') || cmd.ends_with(' ') {
                 findings.push(Finding {
