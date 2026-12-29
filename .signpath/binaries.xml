@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DRAFT ONLY. Not submitted to SignPath; no project exists there yet. Signs the programs inside the Windows zip. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="khaquon.exe"><authenticode-sign/></pe-file>
+    <pe-file path="caplane-proxy.exe"><authenticode-sign/></pe-file>
+    <pe-file path="caplane-scan.exe"><authenticode-sign/></pe-file>
+    <pe-file path="caplane-report.exe"><authenticode-sign/></pe-file>
+    <pe-file path="caplane-verify.exe"><authenticode-sign/></pe-file>
+    <pe-file path="caplane-bench.exe"><authenticode-sign/></pe-file>
+  </zip-file>
+</artifact-configuration>

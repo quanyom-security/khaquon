@@ -71,6 +71,16 @@ export function Receipts({ overview, onChanged }: { overview: Overview; onChange
         )}
       </Panel>
 
+      <Panel title="Verify your download" badge={<Badge tone="warn">Unsigned build</Badge>}>
+        <p>
+          Khaquon&rsquo;s installers are not code-signed yet. Before installing, check that the file&rsquo;s SHA-256
+          matches its line in the <code>SHA256SUMS</code> file supplied with that installer. In PowerShell:
+        </p>
+        <pre>{`Get-FileHash -Algorithm SHA256 .\\Khaquon*${overview.version}*setup.exe
+Select-String -Path .\\SHA256SUMS -Pattern "setup.exe"`}</pre>
+        <p className="hint">A matching checksum shows the download is intact, not who built it.</p>
+      </Panel>
+
       <Panel title="Evidence pack">
         <p>
           Saves the last audit as SARIF, a CycloneDX CBOM, red-team results, the last receipt check and checksums into

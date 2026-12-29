@@ -114,8 +114,8 @@ The upstream is started with a cleared environment, so a server that reads an AP
 ## Release Packaging
 
 - `.github/workflows/release.yml` triggers on `v*` tags (or manual dispatch for build-only runs) and builds a 5-target matrix: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`.
-- Each target ships `khaquon`, `caplane-proxy`, `caplane-scan`, `caplane-verify`, `caplane-bench` in `khaquon-<os>-<arch>.tar.gz` (Unix) or `.zip` (Windows) with per-archive `.sha256` files; the release job also publishes the five flat Windows `.exe` binaries and a combined `SHA256SUMS` (verified with `sha256sum -c`; 10 artifacts, published for `v0.2.1`).
-- `scripts/release.sh` stages the same five local binaries plus `SHA256SUMS` and never uploads or publishes.
+- Each target ships `khaquon`, `caplane-proxy`, `caplane-scan`, `caplane-report`, `caplane-verify`, `caplane-bench` in `khaquon-<os>-<arch>.tar.gz` (Unix) or `.zip` (Windows) with per-archive `.sha256` files; the release job also publishes the five flat Windows `.exe` binaries and a combined `SHA256SUMS` (verified with `sha256sum -c`; 10 artifacts, published for `v0.2.1`).
+- `scripts/release.sh` stages the same six local binaries plus `SHA256SUMS` and never uploads or publishes.
 
 ## Explicit Non-Guarantees
 

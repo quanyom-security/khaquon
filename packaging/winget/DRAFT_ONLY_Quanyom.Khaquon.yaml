@@ -22,15 +22,17 @@ Installers:
     InstallerType: zip
     NestedInstallerType: portable
     NestedInstallerFiles:
-      - RelativeFilePath: khaquon-windows-x86_64/khaquon.exe
+      - RelativeFilePath: khaquon.exe
         PortableCommandAlias: khaquon
-      - RelativeFilePath: khaquon-windows-x86_64/caplane-scan.exe
+      - RelativeFilePath: caplane-scan.exe
         PortableCommandAlias: caplane-scan
-      - RelativeFilePath: khaquon-windows-x86_64/caplane-proxy.exe
+      - RelativeFilePath: caplane-proxy.exe
         PortableCommandAlias: caplane-proxy
-      - RelativeFilePath: khaquon-windows-x86_64/caplane-verify.exe
+      - RelativeFilePath: caplane-report.exe
+        PortableCommandAlias: caplane-report
+      - RelativeFilePath: caplane-verify.exe
         PortableCommandAlias: caplane-verify
-      - RelativeFilePath: khaquon-windows-x86_64/caplane-bench.exe
+      - RelativeFilePath: caplane-bench.exe
         PortableCommandAlias: caplane-bench
     # PLACEHOLDER: v0.2.2 is not released. Replace the hash with the release's before any submission.
     InstallerUrl: https://github.com/quanyom-security/khaquon/releases/download/v0.2.2/khaquon-windows-x86_64.zip

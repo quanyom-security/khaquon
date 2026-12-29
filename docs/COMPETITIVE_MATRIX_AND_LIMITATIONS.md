@@ -13,8 +13,18 @@ Khaquon entries describe the current source, which is **ahead of the v0.2.1 rele
 | [ToolHive](https://github.com/stacklok/toolhive) | Platform that runs MCP servers in containers | Apache-2.0 | Gateway in front of servers, client integration, desktop app | Container isolation per server, identity and access policy, registry, Kubernetes operator |
 | [mcp-context-protector](https://github.com/trailofbits/mcp-context-protector) (archived) | Security wrapper for MCP servers | Apache-2.0 | Configuration pinning, ANSI sanitization, response quarantine | Trust-on-first-use approval, pluggable guardrail models, review and release of quarantined responses, pinning of server instructions |
 | [Lasso MCP Gateway](https://github.com/lasso-security/mcp-gateway) | Plugin gateway for MCP servers | MIT | Request and response screening, config wrapping | Secret and PII masking plugins; optional hosted guardrail (API key) |
+| [Cisco MCP Scanner](https://github.com/cisco-ai-defense/mcp-scanner) | Scanner for MCP servers (only its repository and search listing were checked) | See repository | MCP scanning | Not reviewed in detail |
 | [Lakera / Check Point AI Guardrails](https://docs.lakera.ai/docs/quickstart) | Hosted guardrail API | Commercial | Prompt-injection screening | Model-based detection across many attack styles, PII and content checks |
 | [C1.ai](https://www.c1.ai) | Identity governance for people, non-human identities and agents | Commercial | Credential handling outside agent context | Identity lifecycle, access reviews, runtime governance, discovery of unsanctioned tools |
+
+**Not reviewed** (no claim is made about them): Akto, Harmonic Security, Knostic, Zenity, Noma, Onyx, Runlayer,
+MintMCP, Aembit, Speakeasy, Docker MCP Gateway, Microsoft MCP Gateway, IBM ContextForge, Prisma AIRS, CrowdStrike
+Falcon AIDR, Cloudflare MCP Portals, AWS AgentCore.
+
+## Where a narrow opening looks real
+Windows-first, offline, no account, no container: a desktop console and a proxy that wraps `.cmd` shim servers,
+decisions made without a model, and receipts verifiable offline. This describes our own design. It does not say
+others lack each part, and Pipelock in particular also issues offline-verifiable receipts.
 
 ## What Khaquon offers, stated narrowly
 
