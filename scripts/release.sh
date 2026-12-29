@@ -6,7 +6,7 @@ OUT_DIR="${1:-dist}"
 mkdir -p "$OUT_DIR"
 
 cargo build --release --workspace
-for bin in khaquon caplane-proxy caplane-scan caplane-verify caplane-bench; do
+for bin in khaquon caplane-proxy caplane-scan caplane-report caplane-verify caplane-bench; do
   if [ -f "target/release/${bin}" ]; then
     cp "target/release/${bin}" "$OUT_DIR/"
   elif [ -f "target/release/${bin}.exe" ]; then

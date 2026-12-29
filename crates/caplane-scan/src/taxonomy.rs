@@ -1,5 +1,6 @@
 //! OWASP identifiers used on findings. Titles follow the OWASP MCP Top 10 (2025) and
-//! the OWASP Top 10 for Agentic Applications (2026).
+//! the OWASP Top 10 for Agentic Applications (2026). The MCP list is in beta, and
+//! OWASP's repository names MCP06 both ways, so both are shown.
 
 pub const OWASP_MCP: [(&str, &str); 10] = [
     ("MCP01:2025", "Token Mismanagement and Secret Exposure"),
@@ -10,7 +11,10 @@ pub const OWASP_MCP: [(&str, &str); 10] = [
         "Software Supply Chain Attacks and Dependency Tampering",
     ),
     ("MCP05:2025", "Command Injection and Execution"),
-    ("MCP06:2025", "Intent Flow Subversion"),
+    (
+        "MCP06:2025",
+        "Intent Flow Subversion (Prompt Injection via Contextual Payloads)",
+    ),
     (
         "MCP07:2025",
         "Insufficient Authentication and Authorization",

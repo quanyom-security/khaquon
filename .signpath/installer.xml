@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DRAFT ONLY. Not submitted to SignPath. Signs the desktop installers. To also sign the program inside
+     an installer, sign it before bundling; this configuration does not reach into NSIS or MSI contents. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <msi-file path="*.msi" min-matches="1" max-matches="1"><authenticode-sign/></msi-file>
+    <pe-file path="*-setup.exe" min-matches="1" max-matches="1"><authenticode-sign/></pe-file>
+  </zip-file>
+</artifact-configuration>

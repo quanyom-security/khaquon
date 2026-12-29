@@ -49,7 +49,7 @@ When building or fixing features, make engineering decisions automatically using
 ### Rust & Windows Desktop Repo (`khaquon-public`):
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace` (baseline: `309/309`, including `khaquon-desktop-core`)
+3. `cargo test --workspace` (baseline: `313/313`, including `khaquon-desktop-core`)
 4. `cargo test -p caplane-sandbox --features wasm` (`4/4`)
 5. `python scripts/run_redteam_suite.py` (`20/20`)
 6. `cargo audit --no-yanked -D warnings`

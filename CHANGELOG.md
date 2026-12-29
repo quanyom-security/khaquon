@@ -9,6 +9,8 @@
 - **Fixed:** `git-diff` now fails, or names what it skipped, instead of passing content it could not check (piped config edits, renames, UTF-16, unparseable or untracked configs, submodules), and runs no filters, hooks or lazy fetches set by the repository. A stuck upstream no longer blocks `/health`; calls still run one at a time, so queued ones wait up to 30 s, and an oversized stdio reply no longer spoils later ones.
 - **Slower, by design:** reading the current tool definition before each call raises local round-trip latency to 0.46–0.61 ms p50 and 0.99–1.40 ms p95 (three runs of `caplane-bench 2000`, tool list answered in process), from 0.231 ms p50 in v0.2.1.
 - **Fixed:** settings such as `AUTH_MODE=oauth` or `AUTH_TYPE=none` are no longer reported as secrets in MCP configs and `.env` files.
+- **Fixed:** variable references such as `Bearer ${TOKEN}` or `%TOKEN%` are no longer reported as secrets, and literal credentials in an MCP server's `headers` are now reported.
+- **Release:** `caplane-report` is included in the release archives; a tag that does not match the version fails the build.
 - **Reply screening (`caplane-proxy`):** terminal escapes and known invisible characters are stripped (joiners and emoji variation selectors stay); replies with known override phrases are quarantined and receipted by digest.
 - **`caplane-proxy wrap-config`:** dry-run by default, with backup and `--unwrap`. New `--pass-env` for stdio upstreams.
 - **Scanner:** tool/server shadowing rule `KHAQ-SHD-001`, `git-diff` pre-commit scan, OWASP tags on SARIF rules and on weak-algorithm CBOM entries.

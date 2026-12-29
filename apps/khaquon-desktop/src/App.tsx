@@ -73,6 +73,7 @@ export function App() {
           <ProxyBadge status={status} />
           <p>{overview.entitlement.phase === 'community' ? 'Community, free forever' : `Plan: ${overview.entitlement.planTier}`}</p>
           <p>Khaquon uploads nothing.</p>
+          <p>Unsigned open-source build: verify its SHA-256.</p>
         </footer>
       </nav>
       <main>

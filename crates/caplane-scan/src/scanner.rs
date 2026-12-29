@@ -382,6 +382,52 @@ fn is_auth_setting(key: &str, value: &str) -> bool {
     NAMES.iter().any(|n| key.ends_with(n)) && WORDS.contains(&value.as_str())
 }
 
+/// A value made only of variable references, optionally after an auth scheme, such
+/// as `Bearer ${TOKEN}`, `%TOKEN%` or `${input:api-key}`. Bare `$NAME` and `%NAME%`
+/// count only in upper case, since lower-case ones are usually real passwords. A
+/// default value (`${TOKEN:-abc}`) or any other literal text is not a reference.
+fn is_placeholder(value: &str) -> bool {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        let one = concat!(
+            r"(?:\$\{(?:input|env|config):[A-Za-z0-9_.\-]+\}",
+            r"|\$\{[A-Za-z_][A-Za-z0-9_.]*(?::-)?\}",
+            r"|\$\{\{\s*(?:secrets|env|vars)\.[A-Za-z0-9_]+\s*\}\}",
+            r"|(?-i:\$env:[A-Za-z_][A-Za-z0-9_]*|\$[A-Z_][A-Z0-9_]*|%[A-Z_][A-Z0-9_]*%))",
+        );
+        Regex::new(&format!(
+            r"(?i)^(?:(?:bearer|basic|token|apikey|api-key)\s+)?{one}(?:[:/@]?{one})*$"
+        ))
+        .ok()
+    });
+    // A trailing comment in a `.env` line is not part of the value.
+    let value = value.split(" #").next().unwrap_or(value);
+    let value = value.trim().trim_matches(['"', '\'']).trim();
+    re.as_ref().is_some_and(|r| r.is_match(value))
+}
+
+/// Whether a header's name and value look like a credential being sent.
+fn is_credential_header(name: &str, value: &str) -> bool {
+    let n = name.to_ascii_lowercase().replace('_', "-");
+    let named = [
+        "authorization",
+        "cookie",
+        "token",
+        "secret",
+        "apikey",
+        "password",
+        "auth",
+    ]
+    .iter()
+    .any(|part| n.contains(part))
+        || n.ends_with("-key");
+    // Counters, protocol settings and request ids are not credentials.
+    let setting = is_auth_setting(&n.replace('-', "_"), value)
+        || (value.len() <= 10 && value.bytes().all(|b| b.is_ascii_digit()))
+        || n == "idempotency-key";
+    named && !setting
+}
+
 fn scan_secrets_in_env(rel: &str, content: &str, findings: &mut Vec<Finding>) {
     let key_hint = env_key_hint_regex();
     for (idx, line) in content.lines().enumerate() {
@@ -400,7 +446,7 @@ fn scan_secrets_in_env(rel: &str, content: &str, findings: &mut Vec<Finding>) {
             if let Some(caps) = re.captures(trimmed) {
                 let val = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
                 if !val.is_empty()
-                    && !val.starts_with("${")
+                    && !is_placeholder(val)
                     && !val.eq_ignore_ascii_case("changeme")
                     && !val.eq_ignore_ascii_case("replace_me")
                 {
@@ -837,16 +883,34 @@ fn scan_mcp_config(rel: &str, raw: &str, max_depth: usize, findings: &mut Vec<Fi
                 });
             }
         }
+        if let Some(headers) = cfg.get("headers").and_then(|v| v.as_object()) {
+            for (name, value) in headers {
+                let Some(val) = value.as_str() else {
+                    continue;
+                };
+                if val.is_empty() || !is_credential_header(name, val) || is_placeholder(val) {
+                    continue;
+                }
+                findings.push(Finding {
+                    rule_id: "KHAQ-SEC-003".into(),
+                    severity: Severity::Critical,
+                    title: "Plaintext secret in MCP server headers".into(),
+                    message: format!("Server '{server_name}' embeds header '{name}' (value redacted)."),
+                    file: rel.to_string(),
+                    line: 1,
+                    owasp_mcp: vec!["MCP01:2025".into(), "MCP08:2025".into()],
+                    owasp_asi: vec!["ASI03".into()],
+                    evidence: format!("server={server_name};header={name};value={}", redact_secret(val)),
+                    remediation: "Reference a variable such as ${TOKEN}, or inject credentials with a secretless proxy.".into(),
+                });
+            }
+        }
         if let Some(env_map) = cfg.get("env").and_then(|v| v.as_object()) {
             for (k, v) in env_map {
                 let Some(val) = v.as_str() else {
                     continue;
                 };
-                if val.is_empty()
-                    || val.starts_with("${")
-                    || val.starts_with("$")
-                    || is_auth_setting(k, val)
-                {
+                if val.is_empty() || is_placeholder(val) || is_auth_setting(k, val) {
                     continue;
                 }
                 let kl = k.to_ascii_lowercase();

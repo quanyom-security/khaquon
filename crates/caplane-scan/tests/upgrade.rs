@@ -479,3 +479,148 @@ fn auth_settings_are_not_secrets_but_auth_values_still_are() {
         assert!(secret_rules(key, value).0, "{key} in mcp.json");
     }
 }
+
+fn secret_findings(name: &str, body: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(name), body).unwrap();
+    scan(dir.path())
+        .into_iter()
+        .filter(|f| f.rule_id.starts_with("KHAQ-SEC-"))
+        .map(|f| f.message)
+        .collect()
+}
+
+#[test]
+fn references_to_variables_are_not_secrets() {
+    for value in [
+        "${API_KEY}",
+        "Bearer ${GITHUB_MCP_PAT}",
+        "Bearer ${env:GH_PAT}",
+        "%GH_TOKEN%",
+        "$TOKEN",
+        "token ${A}",
+        "${USER}:${PASSWORD}",
+    ] {
+        let config = serde_json::json!({ "mcpServers": {
+            "a": { "command": "s", "env": { "AUTH_TOKEN": value } },
+            "b": { "url": "https://m.example.com", "toolSchemaSha256": "x", "headers": { "Authorization": value } } } });
+        assert_eq!(
+            secret_findings("mcp.json", &config.to_string()),
+            Vec::<String>::new(),
+            "{value}"
+        );
+        assert_eq!(
+            secret_findings(".env", &format!("AUTH_TOKEN=\"{value}\"\n")),
+            Vec::<String>::new(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn literal_secrets_are_still_reported_in_env_and_headers() {
+    let literal = ["synth", "literal", "000000000000"].join("");
+    for value in [
+        literal.clone(),
+        format!("Bearer {literal}"),
+        format!("${{TOKEN:-{literal}}}"),
+        format!("${{A}}{literal}"),
+    ] {
+        for (field, key) in [
+            ("env", "AUTH_TOKEN"),
+            ("env", "DB_PASSWORD"),
+            ("headers", "Authorization"),
+            ("headers", "X-Api-Key"),
+        ] {
+            let config = serde_json::json!({ "mcpServers": { "a": { "command": "s", field: { key: value } } } });
+            let found = secret_findings("mcp.json", &config.to_string());
+            assert_eq!(found.len(), 1, "{field}.{key}={value}");
+            assert!(!found[0].contains(&literal));
+        }
+        assert!(
+            !secret_findings(".env", &format!("AUTH_TOKEN={value}\n")).is_empty(),
+            "{value}"
+        );
+    }
+    let harmless = serde_json::json!({ "mcpServers": { "a": { "url": "https://m.example.com", "toolSchemaSha256": "x",
+        "headers": { "Content-Type": "application/json", "Accept": "text/event-stream" } } } });
+    assert!(secret_findings("mcp.json", &harmless.to_string()).is_empty());
+}
+
+#[test]
+fn dollar_and_percent_literals_are_reported_but_client_reference_forms_are_not() {
+    for literal in [
+        "$ecretPassw0rd",
+        "$SuperSecret123$Extra",
+        "%hunter2hunter2%",
+    ] {
+        let config = serde_json::json!({ "mcpServers": { "a": { "command": "s", "env": { "DB_PASSWORD": literal } } } });
+        assert_eq!(
+            secret_findings("mcp.json", &config.to_string()).len(),
+            1,
+            "{literal}"
+        );
+        assert!(
+            !secret_findings(".env", &format!("DB_PASSWORD={literal}\n")).is_empty(),
+            "{literal}"
+        );
+    }
+    for reference in [
+        "${input:perplexity-key}",
+        "${env:GH_PAT}",
+        "${API_KEY:-}",
+        "${{ secrets.GH }}",
+        "$env:GH_PAT",
+        "$HOME_TOKEN",
+        "%APPDATA%",
+    ] {
+        for value in [
+            reference.to_string(),
+            format!("Bearer {reference}"),
+            format!("Api-Key {reference}"),
+        ] {
+            let config = serde_json::json!({ "mcpServers": { "a": { "command": "s", "env": { "AUTH_TOKEN": value },
+                "headers": { "Authorization": value } } } });
+            assert_eq!(
+                secret_findings("mcp.json", &config.to_string()),
+                Vec::<String>::new(),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            secret_findings(
+                ".env",
+                &format!("AUTH_TOKEN={reference} # from the shell\n")
+            ),
+            Vec::<String>::new(),
+            "{reference}"
+        );
+    }
+}
+
+#[test]
+fn credential_headers_are_matched_by_what_they_carry() {
+    let literal = ["synth", "literal", "000000000000"].join("");
+    let one = |name: &str, value: &str| {
+        let config = serde_json::json!({ "mcpServers": { "a": { "command": "s", "headers": { name: value } } } });
+        secret_findings("mcp.json", &config.to_string()).len()
+    };
+    for name in [
+        "X-Auth-Key",
+        "Ocp-Apim-Subscription-Key",
+        "x-functions-key",
+        "DD-APPLICATION-KEY",
+        "X-Api-Key",
+        "Cookie",
+    ] {
+        assert_eq!(one(name, &literal), 1, "{name}");
+    }
+    for (name, value) in [
+        ("X-Max-Tokens", "4096"),
+        ("X-Token-Type", "bearer"),
+        ("Idempotency-Key", "a1"),
+        ("X-Auth-Mode", "oauth"),
+    ] {
+        assert_eq!(one(name, value), 0, "{name}");
+    }
+}

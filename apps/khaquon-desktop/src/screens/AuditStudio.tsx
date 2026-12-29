@@ -42,6 +42,15 @@ export function AuditStudio(props: { target: string | null }) {
         Check a repository, <code>mcp.json</code> or <code>SKILL.md</code>. Files are read, never run or uploaded.
       </p>
 
+      <Panel title="Getting started">
+        <ol>
+          <li>Scan a folder or <code>mcp.json</code> here.</li>
+          <li>In Live Proxy, preview what wrapping your config would change. <code>--unwrap</code> reverses it.</li>
+          <li>Start the proxy and watch decisions.</li>
+          <li>In Receipts &amp; Enterprise, export the evidence pack.</li>
+        </ol>
+      </Panel>
+
       <Panel title="Target">
         <p className="path">{target ?? 'Drop a folder or file on this window, or choose one.'}</p>
         <div className="row">
