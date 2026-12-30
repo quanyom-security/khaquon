@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.2 (prepared, not released) — Phase 6: Agentic Mesh, PQC Agility & Enterprise Scale (local implementation)
+## 0.2.2 (2026-12-30) — Phase 6: Agentic Mesh, PQC Agility & Enterprise Scale (local implementation)
 
 - **Windows desktop app (`apps/khaquon-desktop`, `crates/khaquon-desktop-core`):** Added a Tauri v2 app with four screens (Audit Studio, Live Proxy and tray, Strike & RAG Lab, Receipts & Compliance) that uses the workspace crates in process. File paths come only from native dialogs, each IPC command has its own capability entry, and tokens are kept in Windows Credential Manager. `windows-release.yml` builds unsigned MSI and NSIS installers as workflow artifacts and publishes nothing.
 - **Kill switch:** the emergency stop now blocks calls in every mode, including `shadow`, with regression tests.
