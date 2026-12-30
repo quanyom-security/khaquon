@@ -5,6 +5,7 @@ pub mod adapters;
 pub mod approvals;
 pub mod auth;
 pub mod controls;
+pub mod hosted;
 pub mod http_upstream;
 pub mod mcp;
 pub mod policy_file;

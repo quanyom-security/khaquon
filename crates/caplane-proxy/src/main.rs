@@ -3,6 +3,7 @@
 use caplane_core::Gate;
 use caplane_proxy::adapters::{ProxyError, Result};
 use caplane_proxy::auth::normalize_exact_origin;
+use caplane_proxy::hosted::{HostedApprovals, DEFAULT_WAIT};
 use caplane_proxy::http_upstream::HttpUpstream;
 use caplane_proxy::policy_file::LoadedPolicy;
 use caplane_proxy::proxy::{
@@ -36,6 +37,13 @@ Options:\n\
   --pass-env <NAME>      Repeatable, --stdio only. Forward this variable, secrets included, to the upstream\n\
   --policy <path>        JSON policy file (version=1, allowed_tools, tool_effects, tool_pins, decoy_tools, untrusted_sources, denied_arg_strings)\n\
   --receipt-log <path>   Append-only Ed25519 hash-chained ReceiptV2 JSONL file\n\
+  --receipt-args <form>  full (default) | digest: record only a SHA-256 and byte length of tool arguments\n\
+  --control-plane <url>  Ask this control plane to approve step-up calls (https; http only on loopback).\n\
+                         Needs --org-id and --approval-pubkey; the API key is read from the environment\n\
+  --org-id <id>          Organisation every approval must be signed for\n\
+  --approval-pubkey <64> Pinned Ed25519 approval public key (hex)\n\
+  --api-key-env <NAME>   Variable holding the API key (default KHAQUON_API_KEY)\n\
+  --approval-wait-secs <n>  Longest wait for a decision, 1 to 300 (default 60)\n\
   --mode <mode>          shadow | enforce (default) | lockdown\n\
   --signing-key-hex <64> Optional 32-byte Ed25519 seed hex (or env KHAQUON_SIGNING_KEY_HEX)\n\
   --allow-non-loopback   Explicitly permit binding outside 127.0.0.1 / [::1]\n\
@@ -45,6 +53,69 @@ Options:\n\
   --allowed-origin <o>   Repeatable. Add an exact origin (scheme://host[:port], e.g.\n\
                          https://proxy.example.com) for browser Origin headers; no path/query/userinfo.\n\
   --help, -h             Show this help\n"
+}
+
+const DEFAULT_API_KEY_ENV: &str = "KHAQUON_API_KEY";
+
+/// Command-line settings for hosted approvals. All off unless `url` is given.
+#[derive(Default)]
+struct ApprovalFlags {
+    url: Option<String>,
+    org_id: Option<String>,
+    pubkey: Option<String>,
+    key_env: Option<String>,
+    wait_secs: Option<String>,
+}
+
+impl ApprovalFlags {
+    fn set(&mut self, flag: &str, value: String) -> std::result::Result<(), String> {
+        let slot = match flag {
+            "--control-plane" => &mut self.url,
+            "--org-id" => &mut self.org_id,
+            "--approval-pubkey" => &mut self.pubkey,
+            "--api-key-env" => &mut self.key_env,
+            _ => &mut self.wait_secs,
+        };
+        if slot.replace(value).is_some() {
+            return Err(format!("duplicate option: {flag}"));
+        }
+        Ok(())
+    }
+
+    /// A partial configuration is an error, never silently off.
+    fn build(&self, pass_env: &[String]) -> std::result::Result<Option<HostedApprovals>, String> {
+        let Some(url) = &self.url else {
+            if self.org_id.is_some()
+                || self.pubkey.is_some()
+                || self.key_env.is_some()
+                || self.wait_secs.is_some()
+            {
+                return Err("approval options need --control-plane".into());
+            }
+            return Ok(None);
+        };
+        let (Some(org_id), Some(pubkey)) = (&self.org_id, &self.pubkey) else {
+            return Err("--control-plane needs --org-id and --approval-pubkey".into());
+        };
+        let key_env = self.key_env.as_deref().unwrap_or(DEFAULT_API_KEY_ENV);
+        if key_env.is_empty() || key_env.contains(['=', '\0']) {
+            return Err("--api-key-env needs a variable name".into());
+        }
+        if pass_env.iter().any(|n| n.eq_ignore_ascii_case(key_env)) {
+            return Err("--pass-env must not forward the control-plane API key".into());
+        }
+        let api_key = std::env::var(key_env)
+            .map(zeroize::Zeroizing::new)
+            .map_err(|_| "the API key variable named by --api-key-env is not set".to_string())?;
+        let wait = match &self.wait_secs {
+            Some(raw) => Duration::from_secs(
+                raw.parse()
+                    .map_err(|_| "--approval-wait-secs needs a number")?,
+            ),
+            None => DEFAULT_WAIT,
+        };
+        HostedApprovals::new(url, org_id, pubkey, api_key, wait).map(Some)
+    }
 }
 
 /// Validate a bare DNS hostname for the Host allowlist (no scheme, port, wildcard,
@@ -460,6 +531,8 @@ fn main() {
     let mut allowed_hosts: Vec<String> = Vec::new();
     let mut allowed_origins: Vec<String> = Vec::new();
     let mut cmd_after_sep: Vec<String> = Vec::new();
+    let mut args_digest_only = false;
+    let mut approval_flags = ApprovalFlags::default();
 
     let mut i = 0usize;
     while i < raw_args.len() {
@@ -560,6 +633,32 @@ fn main() {
                 };
                 i += 2;
             }
+            "--receipt-args" => {
+                args_digest_only = match raw_args.get(i + 1).map(String::as_str) {
+                    Some("full") => false,
+                    Some("digest") => true,
+                    _ => {
+                        eprintln!("--receipt-args must be full or digest");
+                        std::process::exit(2);
+                    }
+                };
+                i += 2;
+            }
+            flag @ ("--control-plane"
+            | "--org-id"
+            | "--approval-pubkey"
+            | "--api-key-env"
+            | "--approval-wait-secs") => {
+                let Some(v) = raw_args.get(i + 1) else {
+                    eprintln!("missing value for {flag}");
+                    std::process::exit(2);
+                };
+                if let Err(e) = approval_flags.set(flag, v.clone()) {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+                i += 2;
+            }
             "--signing-key-hex" => {
                 let Some(v) = raw_args.get(i + 1) else {
                     eprintln!("missing value for --signing-key-hex");
@@ -604,8 +703,19 @@ fn main() {
         ledger.set_receipt_log_path(lp);
     }
 
+    ledger.set_args_digest_only(args_digest_only);
+
+    let hosted_approvals = match approval_flags.build(&pass_env) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("approval settings: {e}");
+            std::process::exit(2);
+        }
+    };
+
     let gate = Gate::new(policy, 256);
     let mut engine = ProxyEngine::new(mode, gate, pubkey_hex.clone(), ledger);
+    engine.hosted_approvals = hosted_approvals;
     for (tool, sha_hex) in tool_pins {
         engine.pins.insert_hash(&tool, sha_hex);
     }
@@ -709,6 +819,35 @@ mod tests {
     use caplane_proxy::auth::normalize_exact_origin;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn partial_approval_settings_fail_closed() {
+        let flags = |pairs: &[(&str, &str)]| {
+            let mut f = super::ApprovalFlags::default();
+            for (k, v) in pairs {
+                f.set(k, (*v).to_string()).unwrap();
+            }
+            f
+        };
+        assert!(matches!(flags(&[]).build(&[]), Ok(None)));
+        let url = ("--control-plane", "https://control.example.com/api/v1");
+        let org = ("--org-id", "org-1");
+        let key = ("--approval-pubkey", "00");
+        for partial in [
+            vec![org],
+            vec![("--approval-wait-secs", "5")],
+            vec![url],
+            vec![url, org],
+            vec![url, key],
+        ] {
+            assert!(flags(&partial).build(&[]).is_err(), "{partial:?}");
+        }
+        let forwarded = flags(&[url, org, key]).build(&["khaquon_api_key".into()]);
+        assert!(forwarded.is_err_and(|e| e.contains("--pass-env")));
+        let unset = flags(&[url, org, key, ("--api-key-env", "KHAQUON_TEST_UNSET_KEY")]).build(&[]);
+        assert!(unset.is_err_and(|e| e.contains("not set")));
+        assert!(flags(&[org]).set("--org-id", "again".into()).is_err());
+    }
 
     #[test]
     fn an_oversized_line_is_one_line_not_several() {

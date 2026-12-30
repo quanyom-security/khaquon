@@ -6,6 +6,7 @@ use crate::controls::{
     is_memory_write_tool, memory_write_fingerprint, screen_memory_write, MemoryQuarantineLedger,
     RateAndCircuitControls, ToolPinStore,
 };
+use crate::hosted::{ApprovalQuery, HostedApprovals};
 use crate::telemetry::ReceiptLedger;
 use caplane_core::{canonicalize_json_str, DecisionKind, Gate, RequestContext};
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,9 @@ pub struct ProxyEngine {
     pub pins: ToolPinStore,
     pub controls: RateAndCircuitControls,
     pub approvals: ApprovalManager,
+    /// Opt-in: step-up calls without a local token wait for a signed decision
+    /// from a control plane. The engine is busy while it waits.
+    pub hosted_approvals: Option<HostedApprovals>,
     pub ledger: ReceiptLedger,
     pub memory_quarantine: MemoryQuarantineLedger,
     pub host_origin_guard: HostOriginGuard,
@@ -151,6 +155,7 @@ impl ProxyEngine {
             pins: ToolPinStore::default(),
             controls: RateAndCircuitControls::default(),
             approvals: ApprovalManager::new(approver_pubkey_hex),
+            hosted_approvals: None,
             ledger,
             memory_quarantine: MemoryQuarantineLedger::default(),
             host_origin_guard: HostOriginGuard::default(),
@@ -214,6 +219,7 @@ impl ProxyEngine {
         now_unix_ms: u64,
     ) -> Result<Value> {
         let start = Instant::now();
+        let mut now_unix_ms = now_unix_ms;
         if env.args_json.len() > MAX_BODY_BYTES || env.schema_json.len() > MAX_BODY_BYTES {
             return Err(ProxyError::BadRequest("payload exceeds max size".into()));
         }
@@ -244,8 +250,10 @@ impl ProxyEngine {
         let memory_fingerprint = memory_rejection
             .as_ref()
             .map(|_| memory_write_fingerprint(&canonical_args));
+        // In digest mode the ledger hashes the real arguments and stores neither.
+        let digest_only = self.ledger.args_digest_only();
         let args_for_receipt = match (&memory_rejection, &memory_fingerprint) {
-            (Some(rejection), Some(fingerprint)) => json!({
+            (Some(rejection), Some(fingerprint)) if !digest_only => json!({
                 "args_redacted": true,
                 "classification": "memory_write_quarantined",
                 "reason_code": rejection.code,
@@ -420,6 +428,7 @@ impl ProxyEngine {
             .evaluate(&env.agent_id, &env.session_id, &req)
             .map_err(|e| ProxyError::BadRequest(e.to_string()))?;
 
+        let mut allow_reason = decision.reason.clone();
         match decision.kind {
             DecisionKind::Allow => {
                 self.controls.record_allow(&env.agent_id, &env.session_id);
@@ -456,7 +465,7 @@ impl ProxyEngine {
                     self.controls.record_allow(&env.agent_id, &env.session_id);
                 } else {
                     let preview_source = if memory_rejection.is_some() {
-                        args_for_receipt.as_str()
+                        "{\"args_redacted\":true}"
                     } else {
                         canonical_args.as_str()
                     };
@@ -474,7 +483,8 @@ impl ProxyEngine {
                         expires_unix_ms: now_unix_ms.saturating_add(300_000),
                     };
                     // Shadow mode never blocks, so it must not fill the queue and fail on it.
-                    if self.mode == ProxyMode::Enforce {
+                    // A hosted approval is not decided from the local queue.
+                    if self.mode == ProxyMode::Enforce && self.hosted_approvals.is_none() {
                         self.approvals.enqueue(pending)?;
                     }
                     let dur = start.elapsed().as_micros() as u64;
@@ -491,7 +501,43 @@ impl ProxyEngine {
                         dur,
                     );
                     if self.mode == ProxyMode::Enforce {
-                        return Err(ProxyError::StepUpRequired(decision.reason));
+                        let Some(hosted) = &self.hosted_approvals else {
+                            return Err(ProxyError::StepUpRequired(decision.reason));
+                        };
+                        let waited = Instant::now();
+                        let outcome = hosted.obtain(&ApprovalQuery {
+                            agent_id: &env.agent_id,
+                            session_id: &env.session_id,
+                            tool: &env.tool,
+                            canonical_args_json: &canonical_args,
+                            now_unix_ms,
+                        });
+                        // Later receipts must not be stamped before the wait.
+                        now_unix_ms =
+                            now_unix_ms.saturating_add(waited.elapsed().as_millis() as u64);
+                        match outcome {
+                            Ok(approval_id) => {
+                                self.controls.record_allow(&env.agent_id, &env.session_id);
+                                allow_reason = format!("hosted approval {approval_id}");
+                            }
+                            Err(why) => {
+                                self.controls.record_denial(&env.agent_id, &env.session_id);
+                                let reason = format!("hosted approval not granted: {why}");
+                                let _ = self.ledger.record(
+                                    &env.session_id,
+                                    &env.agent_id,
+                                    &env.tool,
+                                    "deny",
+                                    &reason,
+                                    self.mode.as_str(),
+                                    &args_for_receipt,
+                                    &fresh_nonce(&mut self.nonce_counter),
+                                    now_unix_ms,
+                                    start.elapsed().as_micros() as u64,
+                                );
+                                return Err(ProxyError::Forbidden(reason));
+                            }
+                        }
                     }
                 }
             }
@@ -538,7 +584,7 @@ impl ProxyEngine {
             &env.agent_id,
             &env.tool,
             "allow",
-            &decision.reason,
+            &allow_reason,
             self.mode.as_str(),
             &args_for_receipt,
             &fresh_nonce(&mut self.nonce_counter),
@@ -548,22 +594,34 @@ impl ProxyEngine {
         if let Some(phrase) = flagged {
             self.quarantined = self.quarantined.saturating_add(1);
             // Only the digest is kept: the reply itself is attacker text.
-            let evidence = json!({
-                "response_sha256": hex::encode(Sha256::digest(response_bytes.as_bytes())),
-                "response_bytes": response_bytes.len(),
-            });
+            let response_sha256 = hex::encode(Sha256::digest(response_bytes.as_bytes()));
+            // Inline receipts have always carried this in `args`. Digest
+            // receipts keep `args` for the call and add fields of their own.
+            let (args, response) = if digest_only {
+                (
+                    args_for_receipt.clone(),
+                    Some((response_sha256, response_bytes.len())),
+                )
+            } else {
+                let evidence = json!({
+                    "response_sha256": response_sha256,
+                    "response_bytes": response_bytes.len(),
+                });
+                (evidence.to_string(), None)
+            };
             let reason = format!("override phrase in tool reply: {phrase:?}");
-            self.ledger.record(
+            self.ledger.record_with_evidence(
                 &env.session_id,
                 &env.agent_id,
                 &env.tool,
                 "block_response",
                 &reason,
                 self.mode.as_str(),
-                &evidence.to_string(),
+                &args,
                 &fresh_nonce(&mut self.nonce_counter),
                 now_unix_ms,
                 dur,
+                response,
             )?;
             if self.mode == ProxyMode::Enforce {
                 self.controls.record_denial(&env.agent_id, &env.session_id);

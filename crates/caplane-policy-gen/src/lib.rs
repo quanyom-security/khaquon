@@ -275,7 +275,7 @@ pub fn generate_policy_diff_from_jsonl(
         }
         if payload.get("args_sha256").is_some() && warnings.len() < MAX_WARNINGS {
             warnings.push(format!(
-                "line {}: arguments too large to record; not used for argument rules",
+                "line {}: arguments recorded as a digest only; not used for argument rules",
                 line_no + 1
             ));
         }

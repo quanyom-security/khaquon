@@ -21,7 +21,7 @@ Two transports are supported:
 
 - Targeted protocol revision: `2026-07-28` (stateless MCP stdio + Streamable HTTP surface implemented in this workspace).
 - Methods implemented: `initialize`, `ping`, `tools/list`, `tools/call` and `notifications/*` (answered with no body, `202` over HTTP). Resources, prompts, sampling and server-initiated streams are not proxied; `GET`/`DELETE /mcp` return `405`.
-- `tools/call` accepts both the standard MCP `{name, arguments}` shape and the Khaquon envelope (`agent_id`, `session_id`, `tool`, `schema_json`, `args_json`). Standard clients are recorded as agent `mcp-client`, with one session per proxy process, so a tripped circuit breaker lasts until the proxy restarts. They cannot supply approval tokens, so a step-up is returned as a refusal.
+- `tools/call` accepts both the standard MCP `{name, arguments}` shape and the Khaquon envelope (`agent_id`, `session_id`, `tool`, `schema_json`, `args_json`). Standard clients are recorded as agent `mcp-client`, with one session per proxy process, so a tripped circuit breaker lasts until the proxy restarts. They cannot supply approval tokens, so a step-up is returned as a refusal unless [hosted approvals](#hosted-approvals) are configured.
 - In `enforce` mode `tools/list` returns only tools that are in `allowed_tools` and match their `tool_pins` hash. For standard clients the hash covers the whole tool definition the upstream serves (name, description, schemas). A hidden tool's current hash is printed to stderr so it can be reviewed and pinned. The definition is read again before every call, and a name the upstream lists twice is refused. In `enforce` mode an envelope call is also checked against the current definition (whole, or its `inputSchema`) when the upstream returns a tool list; an upstream with no list is checked only against the schema the caller sends. Token and cost budgets do not apply to standard clients, which send no estimate.
 - `decoy_tools` in the policy are trap tools listed beside the real ones. A call to one is blocked in every mode, receipted as `deny_decoy`, never forwarded, and freezes the whole proxy: in `enforce` mode every later call is refused until restart, whatever session or agent it names.
 - Upstreams: a stdio server is given the MCP `initialize` handshake. An HTTP upstream must be stateless (no `Mcp-Session-Id`) and reply with plain JSON, not SSE. A client has 10 s to send its whole HTTP request, and a call waits at most 30 s for an earlier one before `503` (at most 16 wait; the rest are refused at once). A `503` call was not run and leaves no receipt. `/health` and Host/Origin refusals never wait. An upstream request is abandoned after 10 s over HTTP and 30 s over stdio (120 s for the first stdio `initialize`). A stdio upstream that times out is shut down with its child processes, and the proxy must be restarted. Calls are handled one at a time, so a slow upstream delays other clients of the same proxy.
@@ -44,7 +44,7 @@ The optional policy field `untrusted_sources` maps a tool name to a source label
 ```
 
 - When the proxy forwards a call to a listed tool, it marks that session as having read the source. This applies to both `tools/call` shapes and to delegated calls. The mark is set before forwarding, so a failed or quarantined reply counts too. A call that is not forwarded does not count.
-- In a tainted session, `mutating`, `egress` and unclassified tools are denied, `bulk_read` and `read_untrusted` tools need a step-up approval, and `read_trusted` tools are allowed. The shipped proxy has no way to grant that approval (standard MCP clients cannot send one, and no command issues one), so in practice those tools stay refused until a restart. `tool_effects` from the policy file is the whole classification: there are no defaults, so list every tool that should stay usable.
+- In a tainted session, `mutating`, `egress` and unclassified tools are denied, `bulk_read` and `read_untrusted` tools need a step-up approval, and `read_trusted` tools are allowed. Without [hosted approvals](#hosted-approvals) the shipped proxy has no way to grant that approval (standard MCP clients cannot send one, and no command issues one), so those tools stay refused until a restart. `tool_effects` from the policy file is the whole classification: there are no defaults, so list every tool that should stay usable.
 - In `enforce` mode a denied call is not forwarded. In `shadow` mode it is receipted as `deny` and forwarded, as for other policy denials.
 - Labels `email`, `ticket`, `web` and `external_doc` always taint. `local_config`, `trusted`, `local`, `config` and `policy` never do. Any other label taints unless `taint_unknown_sources` is `false`. Labels ignore ASCII case and surrounding spaces; tool names must match exactly.
 - The mark lasts until the proxy restarts. An approval allows one call and does not clear it.
@@ -89,9 +89,54 @@ The upstream is started with a cleared environment, so a server that reads an AP
 - Step-up approvals are single-use, `agent_id`-bound, short-TTL, and bound to a canonical args hash with nonce replay protection.
 - **Non-guarantee:** approval authenticity depends on operator key hygiene; there is no built-in HSM requirement.
 
+### Hosted approvals
+
+Opt-in, `enforce` mode, tested against a local fake server only. The control plane itself is not part of this repository.
+
+```
+KHAQUON_API_KEY=... caplane-proxy ... --control-plane https://control.example.com/api/v1 \
+  --org-id <org> --approval-pubkey <64 hex> [--api-key-env NAME] [--approval-wait-secs 60]
+```
+
+A call that needs a step-up, and carries no local approval token, is held while the proxy asks. `https` is required; `http` is accepted only for `127.0.0.0/8` and `[::1]`. Both requests send `Authorization: Bearer <key>`. Redirects are not followed, environment proxy variables are ignored, TLS roots are the bundled Mozilla set (a private CA is not supported), and replies are capped at 16 KiB.
+
+`POST {url}/approvals` (`Content-Type: application/json`, at most 16 KiB):
+
+```json
+{"v":1,"agent_id":"mcp-client","session_id":"mcp-0f3a","tool":"report.export",
+ "arg_keys":["limit","table"],"args_sha256":"<64 hex>","args_bytes":42,
+ "nonce":"<32 hex>","expires_at_unix_ms":1800000300000}
+```
+
+No argument value is sent. `arg_keys` are the sorted top-level key names (empty if the arguments are not an object). The organisation is not sent: the server takes it from the key. Expiry is the call time plus 5 minutes. Reply: any `2xx` with `{"id":"<1 to 128 of A-Za-z0-9_->"}`; other members are ignored.
+
+`GET {url}/approvals/{id}`, every 2 s:
+
+```json
+{"status":"pending"}
+{"status":"decided","signature":"<128 hex>","decision":{"v":1,"org_id":"...","approval_id":"...",
+ "agent_id":"...","session_id":"...","tool":"...","args_sha256":"...","nonce":"...",
+ "decision":"approve","expires_at_unix_ms":1800000300000}}
+```
+
+Members beside `status`, `decision` and `signature` are ignored; `decision` takes exactly the members shown. `decision.decision` is `approve` or `deny`. Every other member must equal what the proxy asked for, its configured organisation and the id it was given. Any other `status` ends the wait with a denial.
+
+`signature` is Ed25519 (hex) by the pinned key over: the bytes `KHAQUON-CONTROL-APPROVAL-V1\0`; then `org_id`, `approval_id`, `agent_id`, `session_id`, `tool`, `args_sha256`, `nonce`, `decision`, each as a big-endian `u64` byte length followed by the UTF-8 bytes; then `expires_at_unix_ms` as a big-endian `u64`.
+
+Test vector (signing seed: 32 bytes of `0x09`; public key `fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618`): `org-1`, `apr-1`, `agent-1`, `session-1`, `email.send`, the SHA-256 of `{"to":"a@example.com"}`, nonce `000102030405060708090a0b0c0d0e0f`, `approve`, `1800000000000`. SHA-256 of the signing bytes: `642134b30c7fb3d7d27104c273a930466ef079235b3415589aa8293033010d1b`. Signature: `452081d5fb6b4dff7cd0b31ec9737032e21ceb7a4aff18cd5583ed1e417c061b16a88b5b824c12268aab6450106a3f4bc1bca3a27fdcafb72bbb7bda2844af06`.
+
+- A decision is used for the one call that asked for it. Each request has a new random nonce, so an earlier decision does not verify.
+- The call is denied on a refusal, a bad or mismatched signature, a `4xx` other than `429` on a poll, any failure of the `POST`, or when no decision arrives within the wait (1 to 300 s, default 60). Outages, `429` and `5xx` while polling are retried until then.
+- The proxy handles one call at a time, so while it waits, other calls wait up to 30 s and then get `503`. Your MCP client may give up before the approval wait ends.
+
 ### Receipts & Evidence
 
-- Arguments that would push a receipt payload past 32 KiB are recorded as `args_sha256` and `args_bytes` instead of inline.
+- A receipt payload (the signed `payload_canonical_json`, keys sorted) has one of two forms. The envelope is `ReceiptV2` in both, and `caplane-verify` checks both the same way.
+  - **Inline** (default): `agent`, `args`, `decision`, `mode`, `reason`, `tool`. `args` is a **string** holding the canonical argument JSON. For a quarantined memory write it holds redaction metadata instead, and for a `block_response` receipt the reply's digest and size.
+  - **Digest**: `agent`, `args`, `args_bytes`, `args_sha256`, `decision`, `mode`, `reason`, `tool`. `args` is JSON **`null`**, `args_sha256` is the lowercase hex SHA-256 of the canonical argument JSON and `args_bytes` its UTF-8 length. A `block_response` receipt adds `response_bytes` and `response_sha256` (between `reason` and `tool`).
+- **Telling them apart:** `args === null` is the digest form and `typeof args === "string"` is inline. A caller cannot forge this, because inline arguments are always a string. A service that must not accept arguments should require `args` to be `null` and `args_sha256` to be present, on every line.
+- `--receipt-args digest` uses the digest form for every receipt. In the default mode it is used only when an inline payload would pass 32 KiB, so a default log mixes both.
+- In digest mode `reason` can still name argument keys and policy terms, though not argument values from the built-in checks. A digest is not secrecy for guessable arguments: a short or predictable value can be recovered by trying candidates. The setting does not change what is kept for reply screening or memory quarantine in process.
 
 - `ReceiptV2` records are Ed25519-signed, hash-chained JSONL with checkpoints and Merkle roots bound to `total_leaves`.
 - `--receipt-log <path>` is append-only with `0o600` and `sync_all()` on Unix.

@@ -60,6 +60,7 @@ pub struct ReceiptLedger {
     pub siem_events: Vec<SiemEvent>,
     pub spans: Vec<OtelSpan>,
     log_path: Option<std::path::PathBuf>,
+    args_digest_only: bool,
 }
 
 impl ReceiptLedger {
@@ -74,6 +75,7 @@ impl ReceiptLedger {
             siem_events: Vec::new(),
             spans: Vec::new(),
             log_path: None,
+            args_digest_only: false,
         }
     }
 
@@ -91,6 +93,47 @@ impl ReceiptLedger {
         issued_unix_ms: u64,
         duration_us: u64,
     ) -> Result<ReceiptV2> {
+        self.record_with_evidence(
+            session_id,
+            agent_id,
+            tool,
+            decision,
+            reason,
+            mode,
+            canonical_args_json,
+            nonce,
+            issued_unix_ms,
+            duration_us,
+            None,
+        )
+    }
+
+    /// Record only a SHA-256 and byte length of the arguments from now on.
+    pub fn set_args_digest_only(&mut self, on: bool) {
+        self.args_digest_only = on;
+    }
+
+    pub fn args_digest_only(&self) -> bool {
+        self.args_digest_only
+    }
+
+    /// As `record`, with the digest and size of a withheld reply as fields of
+    /// their own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_with_evidence(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        tool: &str,
+        decision: &str,
+        reason: &str,
+        mode: &str,
+        canonical_args_json: &str,
+        nonce: &str,
+        issued_unix_ms: u64,
+        duration_us: u64,
+        response: Option<(String, usize)>,
+    ) -> Result<ReceiptV2> {
         let prev = self
             .prev_hash_by_session
             .get(session_id)
@@ -105,10 +148,15 @@ impl ReceiptLedger {
             "reason": reason,
             "tool": tool,
         });
+        if let Some((sha256, bytes)) = response {
+            body["response_sha256"] = sha256.into();
+            body["response_bytes"] = bytes.into();
+        }
         let mut payload = body.to_string();
         // A receipt has a size limit below the proxy's request limit. A call must
         // never go unrecorded, so large arguments are recorded by their digest.
-        if payload.len() > MAX_INLINE_PAYLOAD {
+        // The same form is used for every receipt when digests are asked for.
+        if self.args_digest_only || payload.len() > MAX_INLINE_PAYLOAD {
             // Separate fields, so a caller's arguments cannot imitate the digest.
             body["args"] = serde_json::Value::Null;
             body["args_sha256"] =

@@ -21,6 +21,13 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+# TLS for the proxy's opt-in hosted approvals. Allowed for these crates only.
+exceptions = [
+    { allow = ["ISC"], crate = "ring" },
+    { allow = ["ISC"], crate = "rustls-webpki" },
+    { allow = ["ISC"], crate = "untrusted" },
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
 
 [bans]
 multiple-versions = "warn"

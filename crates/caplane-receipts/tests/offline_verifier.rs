@@ -576,3 +576,37 @@ fn one_byte_payload_sig_flip_reorder_and_wrong_key_all_fail() {
     ]);
     assert!(!bad_key.status.success(), "wrong pubkey must fail");
 }
+
+/// The proxy's two payload forms: inline arguments, and digest only.
+#[test]
+fn v2_inline_and_digest_payloads_both_verify() {
+    let fx = Fixture::new();
+    let key = Keypair::generate();
+    let inline =
+        r#"{"agent":"a","args":"{}","decision":"allow","mode":"enforce","reason":"ok","tool":"t"}"#;
+    let digest = r#"{"agent":"a","args":null,"args_bytes":2,"args_sha256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","decision":"allow","mode":"enforce","reason":"ok","tool":"t"}"#;
+    for (name, payload) in [("inline.jsonl", inline), ("digest.jsonl", digest)] {
+        let receipt = issue_receipt_v2(
+            &key,
+            "key-1",
+            "GENESIS",
+            1,
+            "session-1",
+            "n1",
+            1_700_000_000_000,
+            ActorKind::Agent,
+            payload,
+        )
+        .expect("issue");
+        let path = fx.write(name, &serde_json::to_string(&receipt).unwrap());
+        let out = verify(&[
+            path.to_str().unwrap(),
+            "--v2",
+            "--session",
+            "session-1",
+            "--pubkey",
+            &key.verifying_key_hex(),
+        ]);
+        assert!(out.status.success(), "{name}: {out:?}");
+    }
+}

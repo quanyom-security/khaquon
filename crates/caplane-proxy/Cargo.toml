@@ -28,6 +28,8 @@ url = "2"
 ipnet = "2"
 subtle = "2"
 zeroize = "1"
+# The standard library has no TLS. Used only by opt-in hosted approvals.
+ureq = { version = "=3.1.4", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 tempfile = "3"
