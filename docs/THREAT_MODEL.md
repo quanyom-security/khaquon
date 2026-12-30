@@ -19,12 +19,12 @@
 
 ## Threats Addressed (Locally Tested)
 - Parser differentials & hidden/Bidi/tag/variation-selector Unicode smuggling
-- Confused deputy mutations after untrusted reads (per-session taint `Gate`)
+- Confused deputy mutations after untrusted reads (per-session taint `Gate`, only for tools declared in `untrusted_sources`; the caller-chosen `session_id` is not authenticated)
 - SQL read-only/row-cap bypasses (`U&`, `[...]`, comments, `INTO`, side-effecting functions, nested `LIMIT`)
 - Rug-pull tool-schema drift (SHA-256 hash pinning)
 - Approval arg-swap, cross-agent reuse, and nonce replay
 - HTTP smuggling (duplicate `Host`/`Origin`/`Content-Type`/`Content-Length`, `Transfer-Encoding`), `text/plain` CORS-simple POSTs (`415`), cross-port/`https` origin rebinding attacks (`403`), and policy JSON unknown-field/version ambiguity
-- Webhook SSRF (loopback, RFC1918, link-local, metadata, trailing dots, reserved IPv6/IPv4 CIDRs)
+- Webhook SSRF in the library module, which the proxy does not wire (loopback, RFC1918, link-local, metadata, trailing dots, reserved IPv6/IPv4 CIDRs)
 - Secret leakage in child process environments (`env_clear()` + injection/secret denylist) and scan outputs
 - A2A delegation preimage/scope/lineage/target/session/tool/args swaps, scope escalation, wildcard scopes, hop-range/limit and TTL abuse, hidden Unicode, untrusted callers, weak keys, replay, and orphan/unlinked multi-hop children
 - Memory-write prompt-injection phrases, hidden Unicode/homoglyphs, split JSON-field/token payloads, credential markers, oversized payloads, common tool-name variants, and raw-content exposure in the quarantine ledger or signed receipts (redacted args metadata)

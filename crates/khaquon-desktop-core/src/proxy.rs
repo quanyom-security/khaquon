@@ -123,15 +123,23 @@ impl ProxyController {
         let pubkey = cfg.signer.verifying_key_hex();
         let mut ledger = ReceiptLedger::new(cfg.signer, "khaquon-desktop".into());
         ledger.set_receipt_log_path(cfg.receipt_log.clone());
-        let (policy, pins, decoys) = cfg.policy.map_or_else(
-            || (Policy::default(), BTreeMap::new(), Default::default()),
-            |l| (l.policy, l.tool_pins, l.decoy_tools),
+        let (policy, pins, decoys, sources) = cfg.policy.map_or_else(
+            || {
+                (
+                    Policy::default(),
+                    BTreeMap::new(),
+                    Default::default(),
+                    BTreeMap::new(),
+                )
+            },
+            |l| (l.policy, l.tool_pins, l.decoy_tools, l.untrusted_sources),
         );
         let mut engine = ProxyEngine::new(cfg.mode, Gate::new(policy, 256), pubkey, ledger);
         for (tool, sha) in pins {
             engine.pins.insert_hash(&tool, sha);
         }
         engine.decoy_tools = decoys;
+        engine.untrusted_sources = sources;
         let engine = Arc::new(Mutex::new(engine));
         let checkpoints = Arc::new(Mutex::new(BTreeMap::new()));
         let handle = serve(

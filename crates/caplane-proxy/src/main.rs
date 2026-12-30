@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-use caplane_core::{Gate, Policy};
+use caplane_core::Gate;
 use caplane_proxy::adapters::{ProxyError, Result};
 use caplane_proxy::auth::normalize_exact_origin;
 use caplane_proxy::http_upstream::HttpUpstream;
+use caplane_proxy::policy_file::LoadedPolicy;
 use caplane_proxy::proxy::{
     bind_loopback_http, run_stdio_loop, McpUpstream, ProxyEngine, ProxyMode, MAX_BODY_BYTES,
 };
@@ -13,7 +14,6 @@ use caplane_proxy::vault::SecretlessVault;
 use caplane_proxy::wrap::{wrap_config, WrapOptions};
 use caplane_receipts::Keypair;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ Usage:\n\
 \n\
 Options:\n\
   --pass-env <NAME>      Repeatable, --stdio only. Forward this variable, secrets included, to the upstream\n\
-  --policy <path>        JSON policy file (version=1, allowed_tools, tool_effects, tool_pins, decoy_tools, denied_arg_strings)\n\
+  --policy <path>        JSON policy file (version=1, allowed_tools, tool_effects, tool_pins, decoy_tools, untrusted_sources, denied_arg_strings)\n\
   --receipt-log <path>   Append-only Ed25519 hash-chained ReceiptV2 JSONL file\n\
   --mode <mode>          shadow | enforce (default) | lockdown\n\
   --signing-key-hex <64> Optional 32-byte Ed25519 seed hex (or env KHAQUON_SIGNING_KEY_HEX)\n\
@@ -83,10 +83,8 @@ fn parse_allowed_host(raw: &str) -> std::result::Result<String, String> {
     Ok(host)
 }
 
-type CliPolicy = (Policy, BTreeMap<String, String>, BTreeSet<String>);
-
-fn load_policy(path: &Path) -> std::result::Result<CliPolicy, String> {
-    caplane_proxy::policy_file::load_policy(path).map(|l| (l.policy, l.tool_pins, l.decoy_tools))
+fn load_policy(path: &Path) -> std::result::Result<LoadedPolicy, String> {
+    caplane_proxy::policy_file::load_policy(path)
 }
 
 fn now_unix_ms() -> u64 {
@@ -582,15 +580,15 @@ fn main() {
         std::process::exit(2);
     }
 
-    let (policy, tool_pins, decoy_tools) = match &policy_path {
+    let (policy, tool_pins, decoy_tools, untrusted_sources) = match &policy_path {
         Some(p) => match load_policy(p) {
-            Ok(res) => res,
+            Ok(l) => (l.policy, l.tool_pins, l.decoy_tools, l.untrusted_sources),
             Err(e) => {
                 eprintln!("policy error: {e}");
                 std::process::exit(2);
             }
         },
-        None => (Policy::default(), BTreeMap::new(), BTreeSet::new()),
+        None => Default::default(),
     };
 
     let signer = match load_keypair(signing_key_hex) {
@@ -612,6 +610,7 @@ fn main() {
         engine.pins.insert_hash(&tool, sha_hex);
     }
     engine.decoy_tools = decoy_tools;
+    engine.untrusted_sources = untrusted_sources;
     for host in &allowed_hosts {
         // Hosts are allowed by name; browser Origin headers still must be
         // same-origin with the request Host (including port) or an explicitly
@@ -785,7 +784,9 @@ mod tests {
         );
         let res = load_policy(&path);
         let _ = std::fs::remove_file(&path);
-        let (policy, _, _) = res.expect("empty egress_allowlist should be allowed");
+        let policy = res
+            .expect("empty egress_allowlist should be allowed")
+            .policy;
         assert_eq!(policy.allowed_tools, vec!["read_file"]);
     }
 

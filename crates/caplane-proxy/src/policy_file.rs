@@ -13,6 +13,8 @@ pub struct LoadedPolicy {
     pub policy: Policy,
     pub tool_pins: BTreeMap<String, String>,
     pub decoy_tools: BTreeSet<String>,
+    /// Tools whose forwarded calls read untrusted content, with a source label.
+    pub untrusted_sources: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -38,6 +40,8 @@ struct PolicyFile {
     egress_allowlist: Vec<String>,
     #[serde(default)]
     decoy_tools: BTreeSet<String>,
+    #[serde(default)]
+    untrusted_sources: BTreeMap<String, String>,
 }
 
 fn default_version() -> u32 {
@@ -101,10 +105,31 @@ pub fn parse_policy_str(raw: &str) -> Result<LoadedPolicy, String> {
     }) {
         return Err("decoy_tools must be non-empty names that are not in allowed_tools".into());
     }
+    // An entry that could never match a call is a mistake, not a setting.
+    let usable =
+        |s: &str| !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control);
+    if pf
+        .untrusted_sources
+        .iter()
+        .any(|(tool, source)| !usable(tool) || !usable(source))
+    {
+        return Err(
+            "untrusted_sources needs a tool name and a source label (1 to 128 bytes, no control characters)"
+                .into(),
+        );
+    }
+    for tool in pf.untrusted_sources.keys() {
+        if !policy.allowed_tools.contains(tool) {
+            return Err(format!(
+                "untrusted_sources names \"{tool}\", which is not in allowed_tools (names are case sensitive)"
+            ));
+        }
+    }
     Ok(LoadedPolicy {
         policy,
         tool_pins: pf.tool_pins,
         decoy_tools: pf.decoy_tools,
+        untrusted_sources: pf.untrusted_sources,
     })
 }
 

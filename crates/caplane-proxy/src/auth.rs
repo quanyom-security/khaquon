@@ -93,7 +93,8 @@ impl IssuerIsolatedTokenStore {
     }
 }
 
-/// OIDC/JWT header & claims validator (Okta/Entra compatible, fail-closed on alg=none/unknown).
+/// EdDSA JWT header and claims validator, fail-closed on alg=none/unknown.
+/// Library code only: the proxy does not call it, and no identity provider has been tested.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtHeader {
     pub alg: String,

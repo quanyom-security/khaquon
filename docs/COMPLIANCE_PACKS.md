@@ -4,9 +4,9 @@
 
 | Control Area | Shipped in Local Workspace | Status / Gap |
 | :--- | :--- | :--- |
-| **OAuth 2.1 + PKCE (`S256`)** | `caplane-proxy`: PKCE verifier, mandatory `iss` binding, issuer-keyed token isolation, EdDSA JWT checks | **Local code tested**; no live Okta/Entra tenant integration test yet |
-| **Okta / Entra SSO** | OIDC/JWT validation hook compatible with Okta/Entra claims | **External tenant verification pending** |
-| **SIEM / OTel Telemetry** | `caplane-proxy`: `OtelSpan` + `SiemEvent` JSONL schema (`khaquon.siem.v1`) | **Local JSONL export**; live Splunk/Sentinel/QRadar ingestion not yet verified |
+| **OAuth 2.1 + PKCE (`S256`)** | `caplane-proxy` library only: PKCE verifier, issuer-keyed token store, EdDSA JWT checks | **Not wired into the proxy**, which does not authenticate callers; library tests only |
+| **Single sign-on (OIDC)** | None | **Planned**; no identity provider has been tested |
+| **SIEM / OTel Telemetry** | `caplane-proxy` library only: `OtelSpan` + `SiemEvent` records (`khaquon.siem.v1`) and a JSONL renderer | **Not wired**: the proxy exports nothing |
 | **Tamper-Evident Audit Trail** | `caplane-receipts`: Ed25519 hash-chained `ReceiptV2`, checkpoints, trust bundles, `caplane-verify` offline CLI | **Verified locally** (1-byte tamper tests pass); `ML-DSA-65` is fail-closed stub |
 | **RBAC & Control-Plane Auth** | `caplane-server`: `Admin`/`Approver`/`Auditor`/`ReadOnly`, hashed `khq_` keys, `HttpOnly; SameSite=Strict` cookies, CSRF, DNS-rebinding guard | **Local loopback tested**; multi-tenant RLS DB not yet shipped |
 | **Cryptographic Inventory (CBOM)** | `caplane-scan cbom`: CycloneDX 1.7 JSON with file/line provenance & PQC notes | **Static heuristic** (observed, not runtime TLS probe) |

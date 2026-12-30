@@ -37,6 +37,18 @@ pub struct SiemEvent {
 /// Arguments are inlined only up to this payload size.
 const MAX_INLINE_PAYLOAD: usize = 32 * 1024;
 
+/// Most SIEM events, and most spans, kept in memory. The oldest are dropped.
+pub const MAX_BUFFERED_RECORDS: usize = 10_000;
+
+/// Append, dropping the oldest tenth when full so most appends move nothing.
+fn push_capped<T>(buffer: &mut Vec<T>, item: T) {
+    if buffer.len() >= MAX_BUFFERED_RECORDS {
+        let keep = MAX_BUFFERED_RECORDS - MAX_BUFFERED_RECORDS / 10;
+        buffer.drain(..buffer.len() - keep);
+    }
+    buffer.push(item);
+}
+
 /// Live ReceiptV2 hash-chaining ledger with SIEM JSONL and checkpoint export.
 pub struct ReceiptLedger {
     signer: Keypair,
@@ -130,7 +142,7 @@ impl ReceiptLedger {
         } else {
             "low"
         };
-        self.siem_events.push(SiemEvent {
+        let event = SiemEvent {
             schema: "khaquon.siem.v1".into(),
             product: "Khaquon".into(),
             timestamp_unix_ms: issued_unix_ms,
@@ -142,8 +154,9 @@ impl ReceiptLedger {
             decision: decision.to_string(),
             reason: reason.to_string(),
             receipt_event_hash: receipt.event_hash.clone(),
-        });
-        self.spans.push(OtelSpan {
+        };
+        push_capped(&mut self.siem_events, event);
+        let span = OtelSpan {
             trace_id: receipt.event_hash.chars().take(32).collect(),
             span_name: format!("mcp.tools/call.{tool}"),
             session_id: session_id.to_string(),
@@ -152,7 +165,8 @@ impl ReceiptLedger {
             decision: decision.to_string(),
             mode: mode.to_string(),
             duration_us,
-        });
+        };
+        push_capped(&mut self.spans, span);
         self.receipts.push(receipt.clone());
         if let Some(ref log_path) = self.log_path {
             append_receipt_jsonl(log_path, &receipt)?;
@@ -203,4 +217,50 @@ pub fn append_receipt_jsonl(path: &std::path::Path, receipt: &ReceiptV2) -> Resu
         .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.sync_all())
         .map_err(|e| ProxyError::Internal(format!("write receipt log: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use caplane_receipts::v2::verify_chain_with_checkpoint_v2;
+
+    fn record(ledger: &mut ReceiptLedger, nonce: &str) {
+        let done = ledger.record(
+            "s", "a", "t", "allow", "ok", "enforce", "{}", nonce, 1_000, 1,
+        );
+        assert!(done.is_ok(), "{done:?}");
+    }
+
+    #[test]
+    fn full_buffers_drop_the_oldest_and_keep_the_receipt_chain() {
+        let signer = Keypair::from_seed_32([7u8; 32]);
+        let pubkey = signer.verifying_key_hex();
+        let mut ledger = ReceiptLedger::new(signer, "test".into());
+        record(&mut ledger, "n-1");
+        let (mut event, span) = (ledger.siem_events[0].clone(), ledger.spans[0].clone());
+        ledger.siem_events = vec![event.clone(); MAX_BUFFERED_RECORDS];
+        ledger.spans = vec![span; MAX_BUFFERED_RECORDS];
+        event.reason = "second oldest".into();
+        ledger.siem_events[MAX_BUFFERED_RECORDS / 10] = event;
+
+        record(&mut ledger, "n-2");
+
+        let kept = MAX_BUFFERED_RECORDS - MAX_BUFFERED_RECORDS / 10 + 1;
+        assert_eq!(ledger.siem_events.len(), kept);
+        assert_eq!(ledger.spans.len(), kept);
+        assert_eq!(ledger.siem_events[0].reason, "second oldest");
+        assert_eq!(
+            ledger.siem_events[kept - 1].receipt_event_hash,
+            ledger.receipts[1].event_hash
+        );
+        let checkpoint = ledger.checkpoint_for_session("s");
+        assert!(checkpoint.is_some_and(|cp| verify_chain_with_checkpoint_v2(
+            &ledger.receipts,
+            &pubkey,
+            "GENESIS",
+            "s",
+            &cp
+        )
+        .is_ok()));
+    }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **New policy field `untrusted_sources` (`caplane-proxy`, desktop proxy):** tool name to source label. Forwarding a call to a listed tool taints the session, so later `mutating`, `egress` and unclassified tools are refused in `enforce` mode. Until now nothing called the taint gate. Without the field nothing changes. Older releases reject a policy file that has it. The lock does not contain a hostile caller: the envelope `session_id` is not authenticated, so a new one starts a clean session.
+- **Fixed:** the proxy's in-memory SIEM and span records grew without limit; each now keeps at most the latest 10,000. Receipts and their chain are unchanged.
+- **Docs:** EdDSA JWT and PKCE checks, SIEM/OTel export and webhooks are now described as library code that the proxy does not wire, and identity-provider compatibility claims are removed.
+
 ## 0.2.2 (2026-12-30) — Phase 6: Agentic Mesh, PQC Agility & Enterprise Scale (local implementation)
 
 - **Windows desktop app (`apps/khaquon-desktop`, `crates/khaquon-desktop-core`):** Added a Tauri v2 app with four screens (Audit Studio, Live Proxy and tray, Strike & RAG Lab, Receipts & Compliance) that uses the workspace crates in process. File paths come only from native dialogs, each IPC command has its own capability entry, and tokens are kept in Windows Credential Manager. `windows-release.yml` builds unsigned MSI and NSIS installers as workflow artifacts and publishes nothing.

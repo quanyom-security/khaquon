@@ -117,6 +117,9 @@ pub struct ProxyEngine {
     pub host_origin_guard: HostOriginGuard,
     /// Trap tools no honest task needs. A call is blocked and freezes the session.
     pub decoy_tools: BTreeSet<String>,
+    /// Tool name to source label. Forwarding a call to one of these marks the
+    /// session as having read that source (see `Gate::record_read`).
+    pub untrusted_sources: BTreeMap<String, String>,
     /// Upstream tool definitions last seen by standard MCP clients.
     pub(crate) tool_definitions: BTreeMap<String, String>,
     /// Session identity shared by standard MCP clients of this process.
@@ -152,6 +155,7 @@ impl ProxyEngine {
             memory_quarantine: MemoryQuarantineLedger::default(),
             host_origin_guard: HostOriginGuard::default(),
             decoy_tools: BTreeSet::new(),
+            untrusted_sources: BTreeMap::new(),
             tool_definitions: BTreeMap::new(),
             mcp_session: format!("mcp-{:016x}", rand::random::<u64>()),
             quarantined: 0,
@@ -458,7 +462,7 @@ impl ProxyEngine {
                     };
                     let preview: String = preview_source.chars().take(200).collect();
                     let server_id = format!("apr-{:016x}", rand::random::<u64>());
-                    self.approvals.enqueue(PendingApproval {
+                    let pending = PendingApproval {
                         approval_id: server_id,
                         session_id: env.session_id.clone(),
                         agent_id: env.agent_id.clone(),
@@ -468,7 +472,11 @@ impl ProxyEngine {
                         reason: decision.reason.clone(),
                         created_unix_ms: now_unix_ms,
                         expires_unix_ms: now_unix_ms.saturating_add(300_000),
-                    })?;
+                    };
+                    // Shadow mode never blocks, so it must not fill the queue and fail on it.
+                    if self.mode == ProxyMode::Enforce {
+                        self.approvals.enqueue(pending)?;
+                    }
                     let dur = start.elapsed().as_micros() as u64;
                     let _ = self.ledger.record(
                         &env.session_id,
@@ -487,6 +495,12 @@ impl ProxyEngine {
                     }
                 }
             }
+        }
+
+        // Every forwarded call passes here. Taint before forwarding: a failed or
+        // withheld reply may still have carried untrusted text to the client.
+        if let Some(source) = self.untrusted_sources.get(&env.tool) {
+            self.gate.record_read(&env.session_id, source);
         }
 
         // The upstream may have acted even when its reply is unusable, so a

@@ -26,6 +26,32 @@ Two transports are supported:
 - `decoy_tools` in the policy are trap tools listed beside the real ones. A call to one is blocked in every mode, receipted as `deny_decoy`, never forwarded, and freezes the whole proxy: in `enforce` mode every later call is refused until restart, whatever session or agent it names.
 - Upstreams: a stdio server is given the MCP `initialize` handshake. An HTTP upstream must be stateless (no `Mcp-Session-Id`) and reply with plain JSON, not SSE. A client has 10 s to send its whole HTTP request, and a call waits at most 30 s for an earlier one before `503` (at most 16 wait; the rest are refused at once). A `503` call was not run and leaves no receipt. `/health` and Host/Origin refusals never wait. An upstream request is abandoned after 10 s over HTTP and 30 s over stdio (120 s for the first stdio `initialize`). A stdio upstream that times out is shut down with its child processes, and the proxy must be restarted. Calls are handled one at a time, so a slow upstream delays other clients of the same proxy.
 
+### Untrusted sources (taint lock)
+
+The optional policy field `untrusted_sources` maps a tool name to a source label:
+
+```json
+{
+  "version": 1,
+  "allowed_tools": ["web.fetch", "fs.read", "email.send"],
+  "untrusted_sources": { "web.fetch": "web" },
+  "tool_effects": {
+    "web.fetch": "read_untrusted",
+    "fs.read": "read_trusted",
+    "email.send": "egress"
+  }
+}
+```
+
+- When the proxy forwards a call to a listed tool, it marks that session as having read the source. This applies to both `tools/call` shapes and to delegated calls. The mark is set before forwarding, so a failed or quarantined reply counts too. A call that is not forwarded does not count.
+- In a tainted session, `mutating`, `egress` and unclassified tools are denied, `bulk_read` and `read_untrusted` tools need a step-up approval, and `read_trusted` tools are allowed. The shipped proxy has no way to grant that approval (standard MCP clients cannot send one, and no command issues one), so in practice those tools stay refused until a restart. `tool_effects` from the policy file is the whole classification: there are no defaults, so list every tool that should stay usable.
+- In `enforce` mode a denied call is not forwarded. In `shadow` mode it is receipted as `deny` and forwarded, as for other policy denials.
+- Labels `email`, `ticket`, `web` and `external_doc` always taint. `local_config`, `trusted`, `local`, `config` and `policy` never do. Any other label taints unless `taint_unknown_sources` is `false`. Labels ignore ASCII case and surrounding spaces; tool names must match exactly.
+- The mark lasts until the proxy restarts. An approval allows one call and does not clear it.
+- A tool in `untrusted_sources` must be in `allowed_tools`; the policy is rejected otherwise. A trusted label is accepted and never taints.
+- Without the field, no session is ever tainted.
+- **Limits:** the proxy does not inspect content, so only the listed tools taint. The envelope `session_id` is chosen by the caller and is not authenticated: a caller that changes it gets a clean session, so this does not contain a caller that is itself hostile. All standard MCP clients of one proxy process share one session.
+
 ### Connecting Cursor or Claude Desktop (stdio)
 
 Add to `.cursor/mcp.json` or `claude_desktop_config.json`, with your own paths and a pinned server version:
@@ -70,7 +96,8 @@ The upstream is started with a cleared environment, so a server that reads an AP
 - `ReceiptV2` records are Ed25519-signed, hash-chained JSONL with checkpoints and Merkle roots bound to `total_leaves`.
 - `--receipt-log <path>` is append-only with `0o600` and `sync_all()` on Unix.
 - `caplane-verify` validates chains offline; 1-byte payload/signature tampering, reordering, truncation, and wrong pubkey fail closed.
-- SIEM/OTel record emission and HMAC-signed webhooks are outbound integrations; webhook targets are SSRF-filtered (loopback, RFC1918, link-local, metadata, reserved IPv4/IPv6 ranges, trailing dots).
+- SIEM/OTel export (`ReceiptLedger::export_siem_jsonl`) and HMAC-signed webhooks (`caplane-proxy::webhook`, with an SSRF filter for loopback, RFC1918, link-local, metadata, reserved IPv4/IPv6 ranges and trailing dots) are library code that the proxy does not wire. Nothing is exported or sent. The in-memory records keep at most the latest 10,000 of each; the receipt log is not affected.
+- The library also has EdDSA JWT and PKCE S256 checks (`caplane-proxy::auth`). The proxy does not call them, so it does not authenticate callers, and no identity provider has been tested.
 - **Non-guarantee:** `ML-DSA-65` post-quantum signatures are a fail-closed stub; only Ed25519 is implemented. `caplane-receipts::pqc` exposes the hybrid policy contract (`HybridPolicy`, `HybridSignatureEnvelope`, `verify_hybrid_envelope`, `describe_pqc_status`); `HybridEd25519MlDsa65` and `MlDsa65Only` fail closed with zero silent downgrade, and `caplane-scan pqc-status` reports the current readiness honestly (`fips_validated: false`, `nist_kats_pinned: false`, `downgrade_permitted: false`).
 
 ### A2A Delegation (`caplane-proxy::a2a`)
@@ -97,7 +124,7 @@ The upstream is started with a cleared environment, so a server that reads an AP
   - `GET /api/status`, `GET /api/events`, `GET /api/receipts`, `GET /api/cbom`
   - `POST /api/approvals/:id/approve`, `POST /api/approvals/:id/deny`, `POST /api/approvals/decide`
   - `GET /api/compliance/soc2`, `GET /api/compliance/dpdp`, `GET /api/compliance/eu-ai-act`, `GET /api/compliance/cbom`
-  - `POST /api/keys/mint`, `POST /api/kill-switch`, `POST /api/webhooks`
+  - `POST /api/keys/mint`, `POST /api/kill-switch`
 - RBAC: `readonly`/`approver`/`auditor`/`admin` capabilities are enforced server-side; unauthorized export/mutation fails closed with `403`.
 - `.webmanifest` is served as `application/manifest+json; charset=utf-8`.
 

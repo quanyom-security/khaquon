@@ -26,5 +26,4 @@ Record each exit code before summarizing output. A skipped or blocked check is n
     (`tr -cd '\r' < SHA256SUMS | wc -c` prints 0; `grep -c $'\r'` counts every line in Git Bash) and passes `sha256sum -c`. The combined file is assembled only by the
     tag-triggered publish job, so a `workflow_dispatch` dry run does not prove it.
 
-End with `GO` or `NO-GO`, the exit code table, and the gates that only a person can close
-(`docs/ops/LAUNCH_CHECKLIST_v0.2.2.md`).
+End with `GO` or `NO-GO`, the exit code table, and the gates that only a person can close.

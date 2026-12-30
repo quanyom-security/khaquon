@@ -34,12 +34,11 @@ caplane-verify receipts.jsonl --v2 --session <session-id> --pubkey <hex>
 - `--online-osv` is disabled by default; enabling it requires explicit opt-in and outbound network access from the CI job.
 - **Non-guarantee:** `caplane-scan` is a heuristic static scanner, not a compiler-level proof of safety.
 
-## SIEM / OpenTelemetry / Webhooks
+## SIEM / OpenTelemetry / Webhooks (not wired)
 
-- `caplane-proxy` emits SIEM/OTel-formatted records derived from `ReceiptV2` events.
-- Webhook receivers must be configured explicitly; endpoints are validated by the SSRF-safe HMAC webhook module (loopback, private, link-local, metadata, and reserved ranges are rejected; trailing-dot normalization is checked).
-- `caplane-server` exposes `webhookRules` in `/api/status` and accepts `POST /api/webhooks` under RBAC/CSRF rules.
-- **Non-guarantee:** delivery semantics (retry, ordering, at-least-once) depend on the receiving system; receipts are the source of truth.
+- `caplane-proxy` has no SIEM or OpenTelemetry export. It builds SIEM and span records in memory (at most the latest 10,000 of each) and the library can render the SIEM ones as JSONL, but the proxy writes and sends neither. To feed a SIEM today, ship the `--receipt-log` JSONL with your own collector.
+- The HMAC webhook module (`caplane-proxy::webhook`) builds and checks signed payloads for library users. The proxy sends no webhooks.
+- `caplane-server` exposes `webhookRules` in `/api/status`. It has no route that adds a rule and delivers nothing.
 
 ## Control Plane & Compliance Exports
 
